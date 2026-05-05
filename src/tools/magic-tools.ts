@@ -702,15 +702,15 @@ export const magicWithdrawStatus: ToolDefinition = {
   description: 'Per-custody withdraw readiness. Reports which custodies are L1-ready vs delegated to ER.',
   async execute(_params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
-    const sdkAny = (client as unknown as { sdk: { l1Connection: import('@solana/web3.js').Connection; programId: PublicKey } }).sdk;
-    const flashProgramId = sdkAny.programId.toBase58();
+    // l1Connection + programId live on the WRAPPER (MagicTradeClient), not
+    // on the underlying SDK client. They're declared private but exist at
+    // runtime — the cast pierces TS's compile-time visibility.
+    const wrap = client as unknown as { l1Connection: import('@solana/web3.js').Connection; programId: PublicKey };
+    const flashProgramId = wrap.programId.toBase58();
 
     const custodies = client.poolConfig.custodies;
-    const targetCustodyByKey = new Map<string, true>();
-    for (const m of client.poolConfig.markets) targetCustodyByKey.set(m.targetCustody.toBase58(), true);
-
     const keys = custodies.map((cu) => cu.custodyAccount);
-    const infos = await sdkAny.l1Connection.getMultipleAccountsInfo(keys, 'confirmed');
+    const infos = await wrap.l1Connection.getMultipleAccountsInfo(keys, 'confirmed');
 
     const balances = await client.getAvailableBalances().catch(() => new Map());
 
