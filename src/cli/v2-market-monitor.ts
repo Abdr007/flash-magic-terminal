@@ -27,7 +27,12 @@ interface MonitorDeps {
   client: MagicTradeClient;
 }
 
-const REFRESH_MS = 5_000;
+// 1 Hz live updates. Per-tick cost: 1 Pyth Hermes batch + 1 ER
+// `getMultipleAccountsInfo` over cached market PDAs + 1 `getSlot`. fstats
+// volume + Pyth 24h-ago prices use their own caches (30 s / 30 min) so we
+// don't burn rate-limit headroom on them. Refresh-in-progress guard below
+// prevents overlap if any tick spills past 1 s on a slow link.
+const REFRESH_MS = 1_000;
 const USD_POWER = 1_000_000;
 const PRICE_MOVE_PCT = 1.0;
 const OI_CHANGE_USD = 10_000;
