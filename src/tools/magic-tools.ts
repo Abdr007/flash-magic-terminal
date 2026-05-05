@@ -712,8 +712,6 @@ export const magicWithdrawStatus: ToolDefinition = {
     const keys = custodies.map((cu) => cu.custodyAccount);
     const infos = await wrap.l1Connection.getMultipleAccountsInfo(keys, 'confirmed');
 
-    const balances = await client.getAvailableBalances().catch(() => new Map());
-
     let readyCount = 0;
     let delegatedCount = 0;
     let unknownCount = 0;
@@ -722,8 +720,6 @@ export const magicWithdrawStatus: ToolDefinition = {
     for (let i = 0; i < custodies.length; i++) {
       const cu = custodies[i];
       const info = infos[i];
-      const bal = balances.get(cu.symbol);
-      const hasBalance = bal && (bal.deposits > 0 || bal.pendingCredits > 0);
       let status: string;
       if (!info) {
         unknownCount++;
@@ -738,10 +734,7 @@ export const magicWithdrawStatus: ToolDefinition = {
         unknownCount++;
         status = c.faint(`? owner ${info.owner.toBase58().slice(0, 8)}…`);
       }
-      const balHint = hasBalance
-        ? c.muted(`  · you hold ${bal!.deposits + bal!.pendingCredits > 0 ? `${(bal!.deposits + bal!.pendingCredits).toFixed(cu.decimals === 6 ? 2 : 6)} ${cu.symbol}` : ''}`)
-        : '';
-      rows.push({ label: cu.symbol, value: `${status}${balHint}` });
+      rows.push({ label: cu.symbol, value: status });
     }
 
     const summaryParts: string[] = [];
