@@ -1152,19 +1152,11 @@ export const magicVault: ToolDefinition = {
       };
     }
 
-    // Vault — show the AVAILABLE balance per token (free-to-trade), plus a
-    // breakdown line when the token has non-trivial pendingCredits or debits.
-    //
-    //   Why the breakdown matters: pendingCredits look like a balance but
-    //   actually represent tokens leaving the basket (e.g. proceeds from a
-    //   closed trade en route to your wallet). Showing them as a single
-    //   "Available" number was confusing — a user who saw "0.000123 BTC" in
-    //   the vault couldn't withdraw it because it was already on its way out.
-    //
-    //   Layout: token row uses the original Available value; if any other
-    //   component is non-zero we render a faint "↳ ..." annotation underneath
-    //   so the basic case (just deposits, nothing pending) reads identically
-    //   to before.
+    // Vault — single Available column per token. The full UDL / debits /
+    // pending breakdown is intentionally hidden from this view; it's noisy
+    // and confusing for the common case. Use `account` for the V2-mirror
+    // side-by-side or read the on-chain basket directly if you need the
+    // breakdown.
     let totalAvailUsd = 0;
     const rows: Array<{ label: string; value: string }> = [];
     for (const [sym, bal] of balances) {
@@ -1176,20 +1168,6 @@ export const magicVault: ToolDefinition = {
         ? c.primary.bold(isStable ? `$${fmt(bal.available)}` : fmt(bal.available))
         : c.faint(isStable ? '$0.00' : '0.0000');
       rows.push({ label: sym, value });
-
-      // Only annotate when the breakdown would tell a different story than
-      // the headline number. Threshold matches the formatter epsilon so we
-      // don't surface jitter from floating-point arithmetic.
-      const eps = 10 ** -dec / 2;
-      const hasPending = bal.pendingCredits > eps;
-      const hasDebits = bal.debits > eps;
-      if (hasPending || hasDebits) {
-        const parts: string[] = [];
-        parts.push(`UDL ${isStable ? '$' : ''}${fmt(bal.deposits)}`);
-        if (hasPending) parts.push(`pending +${isStable ? '$' : ''}${fmt(bal.pendingCredits)}`);
-        if (hasDebits) parts.push(`debits −${isStable ? '$' : ''}${fmt(bal.debits)}`);
-        rows.push({ label: '', value: c.faint(`↳ ${parts.join(' · ')}`) });
-      }
     }
     rows.push({ label: '', value: '' });
     rows.push({
