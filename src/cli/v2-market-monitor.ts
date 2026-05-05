@@ -155,30 +155,41 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     // delegated there); reading from `accounts` (L1) gives stale committed
     // snapshots that are usually zero or way behind. We reach for `erAccounts`
     // and fall back to L1 only if ER hasn't been initialised.
-    const sdkAny = (client as unknown as {
-      sdk: {
-        erAccounts: {
-          fetchAllMarkets?: (poolId: number) => Promise<Array<{
-            targetCustody: PublicKey;
-            side: string | Record<string, unknown>;
-            collectivePosition?: { sizeUsd?: { toString(): string } };
-          }>>;
-        } | null;
-        accounts: {
-          fetchAllMarkets: (poolId: number) => Promise<Array<{
-            targetCustody: PublicKey;
-            side: string | Record<string, unknown>;
-            collectivePosition?: { sizeUsd?: { toString(): string } };
-          }>>;
-        };
-      };
+    // FAST PATH: batched `getMultipleAccountsInfo` over the known market PDAs.
+    // The SDK's `fetchAllMarkets` does N sequential RPCs (one per market) and
+    // takes ~3s against the live ER router. We replace it with a single
+    // batched RPC and an in-process Anchor decode — typically <300ms.
+    const sdkRoot = (client as unknown as {
+      sdk: { program: { coder: { accounts: { decode: (n: string, b: Buffer) => unknown } } } };
     }).sdk;
-    // Bind `this` — these methods call `this.fetchPool` internally and
-    // unbinding silently throws inside `Promise.all`, swallowed by .catch.
-    // That was the cause of "all zeros" — ER did have data, we just never read it.
-    const marketFetcher = sdkAny.erAccounts?.fetchAllMarkets
-      ? sdkAny.erAccounts.fetchAllMarkets.bind(sdkAny.erAccounts)
-      : sdkAny.accounts.fetchAllMarkets.bind(sdkAny.accounts);
+    const decode = (buf: Buffer): { targetCustody: PublicKey; side: string | Record<string, unknown>; collectivePosition?: { sizeUsd?: { toString(): string } } } | null => {
+      try {
+        return sdkRoot.program.coder.accounts.decode('market', buf) as {
+          targetCustody: PublicKey;
+          side: string | Record<string, unknown>;
+          collectivePosition?: { sizeUsd?: { toString(): string } };
+        };
+      } catch {
+        return null;
+      }
+    };
+    const marketPdas = client.poolConfig.markets.map((m) => m.marketAccount);
+    const marketFetcher = async (): Promise<Array<{
+      targetCustody: PublicKey;
+      side: string | Record<string, unknown>;
+      collectivePosition?: { sizeUsd?: { toString(): string } };
+    }>> => {
+      // ER `getMultipleAccountsInfo` accepts up to 100 keys — we have ~27, so
+      // a single call covers them. Filter out nulls / decode failures.
+      const infos = await erConn.getMultipleAccountsInfo(marketPdas, 'confirmed');
+      const out: Array<{ targetCustody: PublicKey; side: string | Record<string, unknown>; collectivePosition?: { sizeUsd?: { toString(): string } } }> = [];
+      for (const info of infos) {
+        if (!info?.data) continue;
+        const decoded = decode(info.data);
+        if (decoded) out.push(decoded);
+      }
+      return out;
+    };
 
     // Measure each call's latency independently — sharing a Promise.all
     // timer would just give us max(slowest), which made RPC and Oracle look
@@ -199,7 +210,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
 
     const [oracleRes, marketsRes, rpcRes] = await Promise.all([
       timed(pyth.getPrices(tickers).catch(() => new Map() as Map<string, ReturnType<typeof pyth.getPrices> extends Promise<Map<string, infer U>> ? U : never>)),
-      timed(marketFetcher(client.poolConfig.poolId).catch(() => [] as Array<unknown>)),
+      timed(marketFetcher().catch(() => [] as Array<unknown>)),
       timed(erConn.getSlot('confirmed').catch(() => -1)),
     ]);
     const pricesByTicker = oracleRes.value;
@@ -335,7 +346,17 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     recentEvents = recentEvents.filter((e) => eventNow - e.timestamp < 60_000);
     if (recentEvents.length > MAX_EVENTS) recentEvents = recentEvents.slice(-MAX_EVENTS);
 
-    rows.sort((a, b) => b.totalOi - a.totalOi);
+    // Sort by current trading activity: 24h volume primary, OI tiebreaker.
+    // Markets with no volume yet (pre-indexer warm-up) fall to OI ranking,
+    // so high-volume markets (ETH, BTC, SOL) surface immediately and dormant
+    // ones (TXN, INTC, …) sink. Avoids the "ETH below SPY" anomaly we saw
+    // when sorting purely by OI.
+    rows.sort((a, b) => {
+      const va = a.volume24hUsd > 0 ? a.volume24hUsd : -1;
+      const vb = b.volume24hUsd > 0 ? b.volume24hUsd : -1;
+      if (va !== vb) return vb - va;
+      return b.totalOi - a.totalOi;
+    });
     return rows;
   };
 
@@ -380,7 +401,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       `  ${rpcStr}  ${c.faint('|')}  ${oracleStr}  ${c.faint('|')}  ${mktsStr}  ` +
       `${c.faint('|')}  ${slotStr}  ${c.faint('|')}  ${renderStr}  ${c.faint('|')}  ${sourceStr}`;
 
-    const CHROME_LINES = 8;
+    const CHROME_LINES = 7;
     const maxMarketRows = Math.max(5, termHeight - CHROME_LINES);
     const visibleRows = rows.slice(0, maxMarketRows);
     const truncated = rows.length > maxMarketRows;
@@ -398,11 +419,17 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       c.muted('Session'.padStart(11)),
     ].join('');
 
+    // Right-anchored header detail (rows count + clock + key hint). We don't
+    // know the live terminal width inside this string composition, so we just
+    // separate with bullets and let the line wrap if the user is in a tiny
+    // window — alignment is preserved in the data table either way.
+    const headerRight =
+      `${c.muted(`${rows.length} markets`)}  ${c.faint('·')}  ${c.muted(now)}  ` +
+      `${c.faint('·')}  ${c.faint('press')} ${chalk.bold('q')} ${c.faint('to exit')}`;
+
     const lines: string[] = [
-      `  ${c.teal.bold('FLASH MAGIC')} ${c.faint('—')} ${c.teal.bold('MARKET MONITOR')}` +
-      `   ${c.faint('·')}  ${c.muted(`${rows.length} markets`)}`,
+      `  ${c.teal.bold('FLASH MAGIC')} ${c.faint('—')} ${c.teal.bold('MARKET MONITOR')}    ${headerRight}`,
       telemetryLine,
-      c.faint(`  ${now}  |  Press ${chalk.bold('q')} to exit`),
       `  ${c.faint('─'.repeat(85))}`,
       hdr,
       `  ${c.faint('─'.repeat(85))}`,
@@ -435,7 +462,12 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : r.change > 0 ? c.long(changeRaw)
         : r.change < 0 ? c.short(changeRaw)
         : c.faint(changeRaw);
-      const oiStr = formatUsd(r.totalOi).padStart(16);
+      // Empty cells are an em dash, not a misleading "$0.00 / 50 / 50".
+      // Markets with zero OI have no real ratio — distinguish them visually
+      // from genuinely balanced 50/50 markets that *do* have OI.
+      const oiStr = r.totalOi > 0
+        ? formatUsd(r.totalOi).padStart(16)
+        : c.faint('—'.padStart(16));
       const volRaw = r.volumeSource === 'none'
         ? '—'.padStart(14)
         : formatUsd(r.volume24hUsd).padStart(14);
@@ -444,11 +476,14 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : r.volumeSource === 'indexer'
           ? c.muted(volRaw) // dimmer until fstats kicks in / for V2-only markets
           : volRaw;
-      const ratio = `${r.longPct} / ${r.shortPct}`.padStart(14);
-      const ratioColored =
-        r.longPct > 60 ? c.long(ratio)
-          : r.shortPct > 60 ? c.short(ratio)
-          : c.faint(ratio);
+      const ratioRaw = r.totalOi > 0
+        ? `${r.longPct} / ${r.shortPct}`.padStart(14)
+        : '—'.padStart(14);
+      const ratioColored = r.totalOi <= 0
+        ? c.faint(ratioRaw)
+        : r.longPct > 60 ? c.long(ratioRaw)
+          : r.shortPct > 60 ? c.short(ratioRaw)
+          : c.faint(ratioRaw);
       const sessRaw = (r.sessionLabel || (r.sessionState === 'closed' ? 'Closed' : 'Open')).padStart(11);
       const sessStr =
         r.sessionState === 'closed' ? c.short(sessRaw)
@@ -461,18 +496,35 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     if (visibleRows.length === 0) lines.push(c.faint('  No active markets found.'));
     if (truncated) lines.push(c.faint(`  ... +${rows.length - maxMarketRows} more (resize terminal to see all)`));
 
-    // Session legend — pure indicator. Flash trades all markets 24/7.
-    const closedCount = rows.filter((r) => r.sessionState === 'closed').length;
-    const preCount = rows.filter((r) => r.sessionState === 'pre').length;
-    const postCount = rows.filter((r) => r.sessionState === 'post').length;
-    const legendParts = [
-      `${c.long('●')} ${c.faint('Regular')}`,
-      preCount > 0 ? `${c.cyan('◐')} ${c.faint(`Pre (${preCount})`)}` : '',
-      postCount > 0 ? `${c.cyan('◑')} ${c.faint(`Post (${postCount})`)}` : '',
-      closedCount > 0 ? `${c.faint('○')} ${c.faint(`Closed (${closedCount})`)}` : '',
-    ].filter(Boolean).join('   ');
+    // Bottom rule + footer line: session distribution on the left, aggregate
+    // OI / 24h volume on the right. Mirrors a Bloomberg-style status bar.
+    const counts = {
+      cont: rows.filter((r) => r.sessionLabel === '24/7').length,
+      market: rows.filter((r) => r.sessionLabel === 'Market').length,
+      pre: rows.filter((r) => r.sessionState === 'pre').length,
+      post: rows.filter((r) => r.sessionState === 'post').length,
+      open: rows.filter((r) => r.sessionState === 'open' && r.sessionLabel !== '24/7' && r.sessionLabel !== 'Market').length,
+      brk: rows.filter((r) => r.sessionState === 'break').length,
+      closed: rows.filter((r) => r.sessionState === 'closed').length,
+    };
+    const sessParts = [
+      counts.cont ? `${c.long('●')} ${c.faint(`24/7 (${counts.cont})`)}` : '',
+      counts.market ? `${c.long('●')} ${c.faint(`Market (${counts.market})`)}` : '',
+      counts.pre ? `${c.cyan('◐')} ${c.faint(`Pre (${counts.pre})`)}` : '',
+      counts.post ? `${c.cyan('◑')} ${c.faint(`Post (${counts.post})`)}` : '',
+      counts.open ? `${c.long('●')} ${c.faint(`Open (${counts.open})`)}` : '',
+      counts.brk ? `${c.warn('◐')} ${c.faint(`Break (${counts.brk})`)}` : '',
+      counts.closed ? `${c.faint('○')} ${c.faint(`Closed (${counts.closed})`)}` : '',
+    ].filter(Boolean).join('  ');
+
+    const totalOi = rows.reduce((s, r) => s + (Number.isFinite(r.totalOi) ? r.totalOi : 0), 0);
+    const totalVol = rows.reduce((s, r) => s + (Number.isFinite(r.volume24hUsd) ? r.volume24hUsd : 0), 0);
+    const totalsLine =
+      `${c.muted('Σ OI')} ${formatUsd(totalOi)}  ${c.faint('·')}  ` +
+      `${c.muted('Σ 24h vol')} ${formatUsd(totalVol)}`;
+
     lines.push(`  ${c.faint('─'.repeat(85))}`);
-    lines.push(`  ${legendParts}   ${c.faint('·')}   ${c.faint('Pyth + ER · all tradable 24/7')}`);
+    lines.push(`  ${sessParts}    ${c.faint('|')}    ${totalsLine}`);
 
     return lines;
   };
