@@ -1,0 +1,2176 @@
+/**
+ * Magic-mode CLI tools — bound to the new SDK-backed MagicTradeClient.
+ *
+ * Network-aware: defaults follow `config.magicNetwork` (mainnet-beta or devnet).
+ * Mainnet uses Pool.0 on Flash's L1 program (FTv2…hrzV) delegated to the ER;
+ * devnet uses Pool.1 on FMT (FMTgs…txvj).
+ *
+ * Categories:
+ *   - inspection: `magic inspect`, `magic markets`, `magic portfolio`, `magic delegation`
+ *   - lifecycle:  `magic status`, `setup`, `magic deposit`, `faucet`
+ *   - trading:    `magic open`, `magic close`, `magic add-collateral`, `magic remove-collateral`
+ *   - sessions:   `magic session start|stop|status` (P3 — wired in next pass)
+ */
+
+import { z } from 'zod';
+import chalk from 'chalk';
+import { Connection, PublicKey } from '@solana/web3.js';
+import { BN } from '@coral-xyz/anchor';
+import { ToolDefinition, ToolContext, ToolResult, TradeSide } from '../types/index.js';
+import { MagicTradeClient } from '../client/magic-client.js';
+import { formatPrice, formatUsd } from '../utils/format.js';
+import { readMagicHistory, recordMagicTrade } from '../security/magic-history.js';
+import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-health.js';
+import { startMagicAlerts, stopMagicAlerts, getMagicAlerts } from '../monitor/magic-alerts.js';
+import { renderCard, bar, marketHeader, c, DIAMOND, DOT, pad } from '../cli/magic-theme.js';
+
+/** Truncate a long base58 string for display: "5oZL8a…m9KJ". */
+function shortSig(s: string): string {
+  return s.length > 16 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s;
+}
+
+/** USDC mints — mainnet vs devnet test stable. */
+const USDC_MINT_MAINNET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const USDC_MINT_DEVNET = 'Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr';
+
+/**
+ * Pick the explorer base host. Default: Solana Explorer.
+ * Override via FLASH_EXPLORER=solscan (or =explorer to be explicit).
+ *
+ * For magic-mode mainnet trades, all writes hit the ER, so the tx is only
+ * visible to clients pointed at the ER's RPC. Both Solscan and Solana Explorer
+ * accept `?cluster=custom&customUrl=<er>`. URL-encoded so the link copies
+ * cleanly into a browser bar without breaking on `://`.
+ */
+function explorerBase(): { tx: string; acct: string } {
+  const which = (process.env.FLASH_EXPLORER ?? 'explorer').toLowerCase();
+  if (which === 'solscan') return { tx: 'https://solscan.io/tx', acct: 'https://solscan.io/account' };
+  return { tx: 'https://explorer.solana.com/tx', acct: 'https://explorer.solana.com/address' };
+}
+
+/** ER router URL — magic-mode trades land here on mainnet. */
+const MAGIC_ER_URL = 'https://flashtrade.magicblock.app/';
+
+/** Build a tx explorer URL. For magic mainnet, includes the ER customUrl. */
+function solscanTx(sig: string, network: 'mainnet-beta' | 'devnet'): string {
+  const { tx } = explorerBase();
+  if (network === 'devnet') return `${tx}/${sig}?cluster=devnet`;
+  // Magic mainnet — point at the ER router so the tx resolves.
+  return `${tx}/${sig}?cluster=custom&customUrl=${encodeURIComponent(MAGIC_ER_URL)}`;
+}
+
+/** Build an account explorer URL. */
+function solscanAcct(addr: string, network: 'mainnet-beta' | 'devnet'): string {
+  const { acct } = explorerBase();
+  if (network === 'devnet') return `${acct}/${addr}?cluster=devnet`;
+  // For accounts on magic-mode mainnet, the on-chain account is also on L1
+  // (UDL is L1-only, basket is delegated). Keep the link to L1 mainnet so
+  // the user always sees the canonical state.
+  return `${acct}/${addr}`;
+}
+
+/** Flash UI URL — opens in the user's connected-wallet view. */
+function flashUiUrl(): string {
+  return 'https://beta.flash.trade/';
+}
+
+/** Resolve the stable mint for the active network. */
+function stableMintFor(network: 'mainnet-beta' | 'devnet'): string {
+  return network === 'mainnet-beta' ? USDC_MINT_MAINNET : USDC_MINT_DEVNET;
+}
+
+/** Surface program logs from anchor errors — they carry the real reason. */
+function formatAnchorError(err: unknown): string {
+  const e = err as { message?: string; logs?: string[]; transactionLogs?: string[] };
+  const base = e.message ?? String(err);
+  const logs = e.logs ?? e.transactionLogs;
+  if (logs && logs.length > 0) {
+    const trimmed = logs.slice(0, 8).join(' | ');
+    return `${base} [logs: ${trimmed}${logs.length > 8 ? '...' : ''}]`;
+  }
+  return base;
+}
+
+/**
+ * Cached MagicTradeClient per (network, pool, wallet, erEndpoint) tuple.
+ *
+ * Why cache: every magic command was rebuilding the client from scratch,
+ * losing the warmed blockhash, oracle cache, quote cache, and validated
+ * program-set hash. Caching keeps these warm across commands → second
+ * trade in same session is significantly faster.
+ *
+ * When wallet/network/pool/endpoint changes, the old client is shut down
+ * (timers cleared) and replaced — no leaks.
+ */
+const _magicClientCache = new Map<string, MagicTradeClient>();
+
+export function buildMagicClient(context: ToolContext): MagicTradeClient {
+  const kp = context.walletManager.getKeypair();
+  if (!kp) {
+    throw new Error(
+      'No wallet loaded. Run `wallet list` to see saved wallets, then `wallet use <name>` ' +
+        'to reconnect (or `wallet connect <path>` for a one-shot keypair file).',
+    );
+  }
+  const network = context.config.network ?? 'mainnet-beta';
+  const poolName = context.config.poolName ?? (network === 'mainnet-beta' ? 'Pool.0' : 'Pool.1');
+  const erEndpoint = context.config.erRpcUrl ?? 'https://flashtrade.magicblock.app/';
+  const cacheKey = `${network}:${poolName}:${kp.publicKey.toBase58()}:${erEndpoint}`;
+
+  const cached = _magicClientCache.get(cacheKey);
+  if (cached) return cached;
+
+  // Tear down stale clients (different wallet/network/pool/endpoint) so their
+  // background timers don't leak.
+  for (const [k, c] of _magicClientCache) {
+    if (k === cacheKey) continue;
+    try {
+      c.shutdown();
+    } catch {
+      /* best-effort */
+    }
+    _magicClientCache.delete(k);
+  }
+
+  const l1Url =
+    context.config.l1RpcUrl ??
+    (network === 'mainnet-beta' ? 'https://api.mainnet-beta.solana.com' : 'https://api.devnet.solana.com');
+  const l1Connection = new Connection(l1Url, 'confirmed');
+  const client = new MagicTradeClient({
+    wallet: kp,
+    l1Connection,
+    network,
+    poolName,
+    erEndpoint,
+    programIdOverride: context.config.programIdOverride,
+    prioritizationFee: context.config.computeUnitPrice,
+    fastConfirm: context.config.fastConfirm,
+  });
+  _magicClientCache.set(cacheKey, client);
+  return client;
+}
+
+/**
+ * Pre-build and cache a MagicTradeClient at terminal startup so the first
+ * trade doesn't pay the cold-start cost (TLS handshakes, Anchor init, oracle
+ * fetch). Idempotent — safe to call multiple times. Returns the cached client.
+ */
+export function prewarmMagicClient(opts: {
+  walletKeypair: import('@solana/web3.js').Keypair;
+  network: 'mainnet-beta' | 'devnet';
+  poolName: string;
+  erEndpoint: string;
+  l1Url: string;
+  programIdOverride?: string;
+  prioritizationFee?: number;
+  fastConfirm?: boolean;
+}): MagicTradeClient {
+  const cacheKey = `${opts.network}:${opts.poolName}:${opts.walletKeypair.publicKey.toBase58()}:${opts.erEndpoint}`;
+  const existing = _magicClientCache.get(cacheKey);
+  if (existing) return existing;
+  const client = new MagicTradeClient({
+    wallet: opts.walletKeypair,
+    l1Connection: new Connection(opts.l1Url, 'confirmed'),
+    network: opts.network,
+    poolName: opts.poolName,
+    erEndpoint: opts.erEndpoint,
+    programIdOverride: opts.programIdOverride,
+    prioritizationFee: opts.prioritizationFee,
+    fastConfirm: opts.fastConfirm ?? true,
+  });
+  _magicClientCache.set(cacheKey, client);
+  // Pre-warm the most-traded symbols (SOL + BTC) and start the background
+  // refresher so subsequent opens skip the ~300-500ms quote simulate.
+  // fetchOraclePrice now populates oracleCache directly, so the very first
+  // trade after launch can synthesize size locally.
+  for (const sym of ['SOL', 'BTC', 'ETH']) {
+    client.watchOraclePrice(sym);
+    client.fetchOraclePrice(sym).catch(() => undefined);
+  }
+  return client;
+}
+
+/** Tear down all cached clients — used by tests + shutdown path. */
+export function shutdownMagicClients(): void {
+  for (const c of _magicClientCache.values()) {
+    try {
+      c.shutdown();
+    } catch {
+      /* best-effort */
+    }
+  }
+  _magicClientCache.clear();
+}
+
+export const magicInspect: ToolDefinition = {
+  name: 'magicInspect',
+  description: 'Show the active Magic Trade pool — markets, custodies, delegation, network.',
+  parameters: z.object({}),
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+
+    const [platform, delegation, basket, udl] = await Promise.all([
+      client.fetchPlatform(),
+      client.getDelegationStatus(),
+      client.fetchBasket(),
+      client.fetchUserDepositLedger(),
+    ]);
+    const pools = client.listPools();
+    const markets = client.listMarkets();
+    const custodies = client.listCustodies();
+    const allConfigs = client.listPoolConfigsAvailable();
+
+    const lines: string[] = [];
+    lines.push(`Network:  ${client.network}`);
+    lines.push(`Pool:     ${client.poolConfig.poolName} @ ${client.poolConfig.poolAddress.toBase58()}`);
+    lines.push(`Program:  ${client.programId.toBase58()}`);
+    lines.push(`Wallet:   ${client.walletAddress}`);
+    lines.push('');
+    lines.push(`Platform: ${platform ? 'initialised' : 'NOT INITIALISED — pool may not be live on this RPC'}`);
+    lines.push(`Basket:   ${client.basketPda.toBase58()} (delegated=${delegation.basketDelegated})`);
+    lines.push(`UDL:      ${udl ? 'initialised' : 'NOT initialised — run `setup`'}`);
+    lines.push('');
+    lines.push(`Pools enumerated:    ${pools.length} (active pool only — full list via SDK PoolConfig)`);
+    lines.push(`Markets:    ${markets.length}`);
+    markets.slice(0, 12).forEach((m) =>
+      lines.push(`  ${m.symbol.padEnd(10)} ${m.side.padEnd(5)}  maxLev=${m.maxLev}  ${m.pubkey.slice(0, 8)}…`),
+    );
+    if (markets.length > 12) lines.push(`  ... +${markets.length - 12} more`);
+    lines.push('');
+    lines.push(`Custodies:  ${custodies.length}`);
+    custodies.slice(0, 12).forEach((c) =>
+      lines.push(`  ${c.symbol.padEnd(10)} stable=${c.isStable} decimals=${c.decimals} ${c.pubkey.slice(0, 8)}…`),
+    );
+    if (custodies.length > 12) lines.push(`  ... +${custodies.length - 12} more`);
+    lines.push('');
+    lines.push('Other Magic-Block pools (SDK PoolConfig):');
+    allConfigs.forEach((p) => lines.push(`  ${p.cluster.padEnd(14)} ${p.poolName}${p.isActive ? ' ← active' : ''}`));
+
+    return {
+      success: true,
+      message: lines.join('\n'),
+      data: {
+        network: client.network,
+        poolName: client.poolConfig.poolName,
+        platformInitialised: platform !== null,
+        basketInitialised: basket !== null,
+        basketDelegated: delegation.basketDelegated,
+        marketCount: markets.length,
+        custodyCount: custodies.length,
+      },
+    };
+  },
+};
+
+export const magicDelegation: ToolDefinition = {
+  name: 'magicDelegation',
+  description: 'Show basket delegation status (whether trades route to ER or L1).',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const status = await client.getDelegationStatus();
+    return {
+      success: true,
+      message: `basket=${client.basketPda.toBase58()} delegated=${status.basketDelegated}`,
+      data: { basketDelegated: status.basketDelegated },
+    };
+  },
+};
+
+export const magicPortfolio: ToolDefinition = {
+  name: 'magicPortfolio',
+  description: 'Fetch user portfolio from the ER (real on-chain basket + user_deposit_ledger).',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const portfolio = await client.getPortfolio();
+    const walletShort = `${portfolio.walletAddress.slice(0, 4)}…${portfolio.walletAddress.slice(-4)}`;
+    const basketShort = `${client.basketPda.toBase58().slice(0, 4)}…${client.basketPda.toBase58().slice(-4)}`;
+
+    const summaryRows = [
+      { label: 'Wallet',      value: `${c.primary(walletShort)}  ${c.muted(portfolio.walletAddress)}` },
+      { label: 'Basket',      value: `${c.primary(basketShort)}  ${c.muted(solscanAcct(client.basketPda.toBase58(), client.network))}` },
+      { label: 'Balance',     value: `${c.primary(`${portfolio.balance.toFixed(2)} ${portfolio.balanceLabel}`)}` },
+      { label: 'Collateral',  value: c.primary(formatUsd(portfolio.totalCollateralUsd)) },
+      { label: 'Unrealized',  value: portfolio.totalUnrealizedPnl >= 0
+        ? c.long(formatUsd(portfolio.totalUnrealizedPnl))
+        : c.short(formatUsd(portfolio.totalUnrealizedPnl)) },
+      { label: 'Positions',   value: c.primary(String(portfolio.positions.length)) },
+    ];
+
+    const tone = portfolio.totalUnrealizedPnl >= 0 ? 'info' : 'warn';
+    const subtitle = portfolio.positions.length === 0
+      ? c.muted('no open positions')
+      : `${DIAMOND}  ${c.muted(`${portfolio.positions.length} open`)}`;
+
+    let message = renderCard({
+      status: 'Portfolio',
+      tone,
+      subtitle,
+      columns: 1,
+      rows: summaryRows,
+    });
+
+    if (portfolio.positions.length > 0) {
+      const posLines: string[] = [];
+      for (const p of portfolio.positions) {
+        const pnlColor = p.unrealizedPnl >= 0 ? c.long : c.short;
+        const sideColor = p.side === 'long' ? c.long : c.short;
+        posLines.push(
+          `  ${c.teal('▌')}  ${c.primary.bold(p.market.padEnd(7))} ${sideColor(p.side.toUpperCase().padEnd(5))} ${c.muted(`${p.leverage.toFixed(1)}x`)}  ` +
+          `${c.muted('size')} ${c.primary(formatUsd(p.sizeUsd))}  ` +
+          `${c.muted('entry')} ${c.primary(`$${p.entryPrice.toFixed(4)}`)}  ` +
+          `${c.muted('mark')} ${c.primary(`$${p.markPrice.toFixed(4)}`)}  ` +
+          `${c.muted('pnl')} ${pnlColor(formatUsd(p.unrealizedPnl))}  ` +
+          `${c.muted('liq')} ${c.warn(`$${p.liquidationPrice.toFixed(4)}`)}`,
+        );
+      }
+      message += '\n' + posLines.join('\n') + '\n';
+      message += `\n  ${c.cyan('→')} ${c.muted(`UI: ${flashUiUrl()} (connect ${walletShort} to see same positions)`)}\n`;
+    }
+
+    return {
+      success: true,
+      message,
+      data: { portfolio, basketPda: client.basketPda.toBase58() },
+    };
+  },
+};
+
+/**
+ * Read the on-chain basket directly and verify it matches what the UI sees.
+ * Useful when the user wants to confirm CLI/UI parity.
+ */
+export const magicVerify: ToolDefinition = {
+  name: 'magicVerify',
+  description: 'Verify on-chain state matches what the Flash UI sees (basket, positions).',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const [basket, delegation] = await Promise.all([
+      client.fetchBasket(),
+      client.getDelegationStatus(),
+    ]);
+    const positionCount = (basket as { positions?: unknown[] } | null)?.positions?.length ?? 0;
+    const orderCount = (basket as { orders?: unknown[] } | null)?.orders?.length ?? 0;
+
+    const lines = [
+      `Verification — same accounts the Flash UI reads:`,
+      ``,
+      `  Network:        ${client.network}`,
+      `  Pool:           ${client.poolConfig.poolName} (${client.poolConfig.poolAddress.toBase58()})`,
+      `  Program:        ${client.programId.toBase58()}`,
+      `  Wallet:         ${client.walletAddress}`,
+      ``,
+      `  Basket PDA:     ${client.basketPda.toBase58()}`,
+      `    on-chain:     ${basket ? '✓ exists' : '✗ NOT FOUND — UI will show no positions'}`,
+      `    delegated:    ${delegation.basketDelegated ? '✓ to ER (UI must read flashtrade.magicblock.app)' : '✗ on L1'}`,
+      `    positions:    ${positionCount}`,
+      `    orders:       ${orderCount}`,
+      `    solscan:      ${solscanAcct(client.basketPda.toBase58(), client.network)}`,
+      ``,
+      `  Open in UI:     ${flashUiUrl()}    (connect wallet ${client.walletAddress.slice(0, 8)}…)`,
+      ``,
+      `Every CLI trade writes to these accounts. Anything you see here is what the UI sees.`,
+    ];
+    return {
+      success: true,
+      message: lines.join('\n'),
+      data: {
+        basketPda: client.basketPda.toBase58(),
+        positionCount,
+        orderCount,
+        delegated: delegation.basketDelegated,
+      },
+    };
+  },
+};
+
+/** Infer category from a custody's pyth ticker (Crypto.SOL/USD, FX.EUR/USD, etc.). */
+function categoryOf(pythTicker?: string): 'Crypto' | 'Equity' | 'FX' | 'Metal' | 'Commodity' | 'Other' {
+  if (!pythTicker) return 'Other';
+  if (pythTicker.startsWith('Crypto.')) return 'Crypto';
+  if (pythTicker.startsWith('Equity.')) return 'Equity';
+  if (pythTicker.startsWith('FX.')) return 'FX';
+  if (pythTicker.startsWith('Metal.')) return 'Metal';
+  if (pythTicker.startsWith('Commodities.')) return 'Commodity';
+  return 'Other';
+}
+
+export const magicMarkets: ToolDefinition = {
+  name: 'magicMarkets',
+  description: 'List all markets in the active Magic Trade pool grouped by category, with leverage caps.',
+  parameters: z.object({ category: z.string().optional(), filter: z.string().optional() }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const filterCat = (params.category as string | undefined)?.toLowerCase();
+    const filterSym = (params.filter as string | undefined)?.toUpperCase();
+    const pool = client.poolConfig;
+
+    // Build per-symbol summary: side(s) available, maxLev, degenMaxLev, lock, category.
+    type Row = {
+      symbol: string;
+      pair: string;
+      category: ReturnType<typeof categoryOf>;
+      sides: { side: 'long' | 'short'; lockSymbol: string; maxLev: number; degenMaxLev: number; pubkey: string }[];
+    };
+    const bySym = new Map<string, Row>();
+    for (const m of pool.markets) {
+      const target = pool.custodies.find((c) => c.custodyAccount.equals(m.targetCustody));
+      const lock = pool.custodies.find((c) => c.custodyAccount.equals(m.collateralCustody));
+      if (!target) continue;
+      if (filterSym && target.symbol !== filterSym) continue;
+      const tok = pool.tokens.find((t) => t.symbol === target.symbol);
+      const cat = categoryOf(tok?.pythTicker);
+      if (filterCat && cat.toLowerCase() !== filterCat) continue;
+      let row = bySym.get(target.symbol);
+      if (!row) {
+        const pair = (tok?.pythTicker?.split('.').pop() ?? `${target.symbol}/USD`).replace(/\/USD$/, '/USD');
+        row = { symbol: target.symbol, pair, category: cat, sides: [] };
+        bySym.set(target.symbol, row);
+      }
+      const sideStr = (typeof m.side === 'string' ? m.side : Object.keys(m.side as object)[0]) as 'long' | 'short';
+      row.sides.push({
+        side: sideStr,
+        lockSymbol: lock?.symbol ?? '?',
+        maxLev: m.maxLev,
+        degenMaxLev: m.degenMaxLev,
+        pubkey: m.marketAccount.toBase58(),
+      });
+    }
+
+    // Group by category, render as a single tight table.
+    const CATS: ReturnType<typeof categoryOf>[] = ['Crypto', 'Equity', 'FX', 'Metal', 'Commodity', 'Other'];
+    const out: string[] = [
+      '',
+      `  ${chalk.cyan.bold(`MARKETS`)}  ${chalk.dim(`${bySym.size} symbols · ${Array.from(bySym.values()).reduce((n, r) => n + r.sides.length, 0)} markets · pool ${pool.poolName}`)}`,
+      `  ${chalk.dim('─'.repeat(74))}`,
+    ];
+    for (const cat of CATS) {
+      const rows = Array.from(bySym.values()).filter((r) => r.category === cat);
+      if (rows.length === 0) continue;
+      out.push('');
+      out.push(`  ${chalk.cyan(cat.toUpperCase())}  ${chalk.dim(`(${rows.length})`)}`);
+      out.push(
+        '    ' +
+          chalk.dim('Symbol'.padEnd(8)) +
+          chalk.dim('Pair'.padEnd(14)) +
+          chalk.dim('L lock'.padEnd(8)) +
+          chalk.dim('S lock'.padEnd(8)) +
+          chalk.dim('Max'.padEnd(8)) +
+          chalk.dim('Degen'.padEnd(8)),
+      );
+      for (const r of rows.sort((a, b) => a.symbol.localeCompare(b.symbol))) {
+        const longSide = r.sides.find((s) => s.side === 'long');
+        const shortSide = r.sides.find((s) => s.side === 'short');
+        const maxLev = Math.max(longSide?.maxLev ?? 0, shortSide?.maxLev ?? 0);
+        const degenLev = Math.max(longSide?.degenMaxLev ?? 0, shortSide?.degenMaxLev ?? 0);
+        out.push(
+          '    ' +
+            chalk.bold(r.symbol.padEnd(8)) +
+            chalk.dim(r.pair.padEnd(14)) +
+            (longSide?.lockSymbol ?? '-').padEnd(8) +
+            (shortSide?.lockSymbol ?? '-').padEnd(8) +
+            chalk.green(`${maxLev}x`.padEnd(8)) +
+            chalk.yellow(`${degenLev}x`.padEnd(8)),
+        );
+      }
+    }
+    out.push('');
+    out.push(chalk.dim('  Filter: `markets crypto`, `markets fx`, `markets sol`'));
+    out.push('');
+    return {
+      success: true,
+      message: out.join('\n'),
+      data: { count: bySym.size, totalMarkets: Array.from(bySym.values()).reduce((n, r) => n + r.sides.length, 0) },
+    };
+  },
+};
+
+/** Preflight — show everything needed to decide "can I trade right now?" */
+export const magicStatus: ToolDefinition = {
+  name: 'magicStatus',
+  description: 'Show wallet + basket + deposit state. Preflight before trading.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const stable = stableMintFor(client.network);
+    const p = await client.preflight(new PublicKey(stable));
+    const minSol = client.network === 'mainnet-beta' ? 0.005 : 0.01;
+    const faucetHint = client.network === 'mainnet-beta'
+      ? c.muted('← top up SOL on mainnet')
+      : c.muted('← run `faucet` for devnet SOL');
+
+    const ok = (v: boolean) => (v ? c.long('✔ ready') : c.short('✖ not ready'));
+    const walletShort = `${p.walletAddress.slice(0, 4)}…${p.walletAddress.slice(-4)}`;
+    const solWarn = p.l1SolBalance < minSol ? `  ${faucetHint}` : '';
+    const udlWarn = !p.udlInitialised ? `  ${c.muted('← run `setup`')}` : '';
+    const basketWarn = !p.basketInitialised ? `  ${c.muted('← run `setup`')}` : '';
+    const delegateWarn = p.basketInitialised && !p.basketDelegated ? `  ${c.muted('← run `setup` or `delegate`')}` : '';
+    const stableAta = p.stableAtaExists
+      ? `${c.primary('exists')}  ${c.muted(`raw=${p.stableAtaBalance ?? '?'}`)}`
+      : c.muted('not yet — auto-created on deposit');
+    const depositLabel = p.depositCount > 0
+      ? c.primary(String(p.depositCount))
+      : `${c.warn('0')}  ${c.muted('← run `deposit ' + stable + ' <amount>`')}`;
+
+    const allReady = p.udlInitialised && p.basketInitialised && p.basketDelegated && p.depositCount > 0;
+    const subtitle = allReady ? c.long('● ready to trade') : c.warn('● setup incomplete');
+
+    const card = renderCard({
+      status: 'Status',
+      tone: allReady ? 'info' : 'warn',
+      subtitle,
+      columns: 1,
+      rows: [
+        { label: 'Network',    value: `${c.primary(p.network)} ${c.muted('·')} ${c.primary(p.poolName)}` },
+        { label: 'Wallet',     value: `${c.primary(walletShort)}  ${c.muted(p.walletAddress)}` },
+        { label: 'SOL',        value: `${c.primary(p.l1SolBalance.toFixed(4))} SOL${solWarn}` },
+        { label: 'UDL',        value: `${ok(p.udlInitialised)}${udlWarn}` },
+        { label: 'Basket',     value: `${ok(p.basketInitialised)}${basketWarn}` },
+        { label: 'Delegation', value: `${ok(p.basketDelegated)}${delegateWarn}` },
+        { label: 'Stable ATA', value: stableAta },
+        { label: 'Deposits',   value: depositLabel },
+      ],
+    });
+    return { success: true, message: card, data: { preflight: p } };
+  },
+};
+
+export const magicFaucet: ToolDefinition = {
+  name: 'magicFaucet',
+  description: 'Show faucet URLs for devnet SOL and Flash Magic Trade test tokens (devnet only).',
+  async execute(_params, context): Promise<ToolResult> {
+    const network = context.config.network ?? 'mainnet-beta';
+    if (network === 'mainnet-beta') {
+      return {
+        success: true,
+        message:
+          'Mainnet has no faucet — fund your wallet with real SOL + USDC.\n' +
+          'For testing, switch to devnet by setting `MAGIC_NETWORK=devnet` in your .env.',
+      };
+    }
+    const msg = [
+      'Devnet SOL:',
+      '  https://faucet.solana.com/     (captcha-gated, 1 SOL per request)',
+      '  https://faucet.triangleplatform.com/solana/devnet',
+      '  solana airdrop 2 --url devnet   (CLI; often rate-limited)',
+      '',
+      `Devnet stable mint (Magic Trade collateral): ${USDC_MINT_DEVNET}`,
+      '  No public faucet — coordinate via Flash team.',
+    ].join('\n');
+    return { success: true, message: msg };
+  },
+};
+
+/** One-time per-wallet setup: init UDL, init basket, delegate basket. Idempotent. */
+export const magicSetup: ToolDefinition = {
+  name: 'magicSetup',
+  description: 'One-time setup: initialize user deposit ledger, basket, and delegate basket to the ER.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const steps: string[] = [];
+
+    const pre = await client.preflight();
+    const minSol = client.network === 'mainnet-beta' ? 0.005 : 0.01;
+    if (pre.l1SolBalance < minSol) {
+      return {
+        success: false,
+        message:
+          `✗ wallet L1 SOL balance is ${pre.l1SolBalance.toFixed(6)} — need at least ${minSol} to pay for init+delegate.\n` +
+          (client.network === 'mainnet-beta'
+            ? '  Top up SOL on mainnet from any exchange/wallet.'
+            : '  Get devnet SOL: https://faucet.solana.com/  (or run `faucet` for more options)'),
+      };
+    }
+    steps.push(`preflight ok (L1 SOL: ${pre.l1SolBalance.toFixed(4)})`);
+
+    try {
+      const udlSig = await client.initializeUserDepositLedger();
+      steps.push(udlSig === 'already_initialised' ? '✓ UserDepositLedger: already initialised' : `✓ UserDepositLedger initialised: ${udlSig}`);
+    } catch (err) {
+      steps.push(`✗ initializeUserDepositLedger: ${formatAnchorError(err)}`);
+    }
+
+    try {
+      const basketSig = await client.initializeBasket();
+      steps.push(basketSig === 'already_initialised' ? '✓ Basket: already initialised' : `✓ Basket initialised: ${basketSig}`);
+    } catch (err) {
+      steps.push(`✗ initializeBasket: ${formatAnchorError(err)}`);
+    }
+
+    try {
+      const del = await client.getDelegationStatus();
+      if (del.basketDelegated) {
+        steps.push('✓ Basket: already delegated to ER');
+      } else {
+        const sig = await client.delegateBasket();
+        steps.push(`✓ Basket delegated to ER: ${sig}`);
+      }
+    } catch (err) {
+      steps.push(`✗ delegateBasket: ${formatAnchorError(err)}`);
+    }
+
+    return {
+      success: true,
+      message: steps.join('\n'),
+      data: { steps },
+    };
+  },
+};
+
+/**
+ * Deposit tokens into the UserDepositLedger (vault) on L1.
+ * Accepts a symbol (USDC, SOL, etc.) OR a raw mint pubkey, and a human amount.
+ * Examples:
+ *   magic deposit USDC 50          → $50 USDC into vault
+ *   magic deposit SOL 0.1          → 0.1 SOL into vault
+ */
+export const magicDeposit: ToolDefinition = {
+  name: 'magicDeposit',
+  description: 'Deposit collateral to the vault (UDL on L1). args: symbol-or-mint, amount (human units).',
+  parameters: z.object({ token: z.string(), amount: z.number().positive() }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const tokenArg = String(params.token);
+    const amountHuman = params.amount as number;
+
+    // Resolve symbol → mint via PoolConfig; fall back to treating tokenArg as a raw mint.
+    let mintPk: PublicKey;
+    let decimals: number;
+    let symbol: string;
+    const cust = client.poolConfig.custodies.find((c) => c.symbol === tokenArg.toUpperCase());
+    if (cust) {
+      mintPk = cust.mintKey;
+      decimals = cust.decimals;
+      symbol = cust.symbol;
+    } else {
+      try {
+        mintPk = new PublicKey(tokenArg);
+      } catch {
+        return { success: false, message: `Unknown token '${tokenArg}'. Use a symbol (USDC, SOL, BTC…) or a valid mint pubkey.` };
+      }
+      const resolved = client.poolConfig.custodies.find((c) => c.mintKey.equals(mintPk));
+      if (!resolved) {
+        return { success: false, message: `Mint ${mintPk.toBase58()} is not a custody in Pool.0. Run \`inspect\` to see supported tokens.` };
+      }
+      decimals = resolved.decimals;
+      symbol = resolved.symbol;
+    }
+
+    const amountRaw = BigInt(Math.floor(amountHuman * 10 ** decimals));
+    const sig = await client.depositDirect(mintPk, amountRaw);
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Deposit Complete',
+        tone: 'open',
+        subtitle: `${c.long('⇣')}  ${c.muted('wallet → Flash Account')}`,
+        columns: 1,
+        rows: [
+          { label: 'Token',  value: c.primary.bold(symbol) },
+          { label: 'Amount', value: c.primary(`${amountHuman} ${symbol}`) },
+          { label: 'Mint',   value: c.muted(mintPk.toBase58()) },
+        ],
+        url: solscanTx(sig, client.network),
+      }),
+      txSignature: sig,
+    };
+  },
+};
+
+/**
+ * Withdraw tokens from the vault — 2-step process: queue request via the ER,
+ * then settle on L1. Bundled into one CLI command.
+ */
+export const magicWithdraw: ToolDefinition = {
+  name: 'magicWithdraw',
+  description: 'Withdraw from the vault. args: symbol-or-mint, amount (human units).',
+  parameters: z.object({ token: z.string(), amount: z.number().positive() }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const tokenArg = String(params.token);
+    const amountHuman = params.amount as number;
+
+    let mintPk: PublicKey;
+    let decimals: number;
+    let symbol: string;
+    const cust = client.poolConfig.custodies.find((c) => c.symbol === tokenArg.toUpperCase());
+    if (cust) {
+      mintPk = cust.mintKey;
+      decimals = cust.decimals;
+      symbol = cust.symbol;
+    } else {
+      try {
+        mintPk = new PublicKey(tokenArg);
+      } catch {
+        return { success: false, message: `Unknown token '${tokenArg}'.` };
+      }
+      const resolved = client.poolConfig.custodies.find((c) => c.mintKey.equals(mintPk));
+      if (!resolved) {
+        return { success: false, message: `Mint ${mintPk.toBase58()} is not a custody in Pool.0.` };
+      }
+      decimals = resolved.decimals;
+      symbol = resolved.symbol;
+    }
+
+    const amountRaw = BigInt(Math.floor(amountHuman * 10 ** decimals));
+    const result = await client.withdraw(mintPk, amountRaw);
+    return {
+      success: true,
+      message: [
+        '',
+        chalk.green('  Withdrawal Complete'),
+        chalk.dim('  ─────────────────'),
+        `  Token:             ${chalk.cyan(symbol)}`,
+        `  Amount:            ${amountHuman} ${symbol}`,
+        `  Mint:              ${mintPk.toBase58()}`,
+        `  Request TX: ${chalk.dim(shortSig(result.requestSig))}  ${chalk.dim(solscanTx(result.requestSig, client.network))}`,
+        `  Settle  TX: ${chalk.dim(shortSig(result.settleSig))}  ${chalk.dim(solscanTx(result.settleSig, client.network))}`,
+        '',
+      ].join('\n'),
+      txSignature: result.settleSig,
+    };
+  },
+};
+
+/**
+ * Open a position — symbol-driven via the SDK.
+ * Args:
+ *   - market: target asset symbol (e.g. "SOL")
+ *   - side: "long" or "short"
+ *   - collateral: USDC amount in human units (e.g. 100 = $100 USDC)
+ *   - leverage: integer multiplier (e.g. 5 = 5x)
+ *   - collateralToken (optional): default "USDC"
+ */
+export const magicOpen: ToolDefinition = {
+  name: 'magicOpen',
+  description: 'Open a position by symbol. args: market, side, collateral, leverage, [tp?, sl?, collateralToken?].',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    collateral: z.number().positive(),
+    leverage: z.number().positive(),
+    tp: z.number().positive().optional(),
+    sl: z.number().positive().optional(),
+    collateralToken: z.string().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const targetMarket = String(params.market).toUpperCase();
+    const targetSide = params.side as TradeSide;
+    const collateral = params.collateral as number;
+    const leverage = params.leverage as number;
+    const sizeUsd = collateral * leverage;
+
+    // If the user already has an open position on this (market, side), the
+    // program rejects a second `open`. Re-route to `increase` so they can
+    // grow the existing position instead of getting a confusing error.
+    let existing: Awaited<ReturnType<typeof client.getPositions>>[number] | undefined;
+    try {
+      const positions = await client.getPositions();
+      existing = positions.find(
+        (p) => p.market.toUpperCase() === targetMarket && String(p.side).toLowerCase() === targetSide,
+      );
+    } catch {
+      /* fail open — fall through to normal open path */
+    }
+
+    if (existing) {
+      const r = await client.increasePosition(targetMarket, targetSide, sizeUsd, collateral);
+      const newSize = existing.sizeUsd + sizeUsd;
+      const newColl = existing.collateralUsd + collateral;
+      const newLev = newColl > 0 ? newSize / newColl : 0;
+      const sideColor = targetSide === TradeSide.Long ? c.long : c.short;
+
+      // Optionally attach TP/SL to the (now-larger) position. Each is its own
+      // ER tx with rate-limit cooldowns — done in background-ish style with
+      // best-effort error reporting.
+      const triggerNotes: string[] = [];
+      if (params.tp || params.sl) {
+        if (params.tp) {
+          try { await client.placeTrigger(targetMarket, targetSide, params.tp as number, false); }
+          catch (err) { triggerNotes.push(`TP attach failed: ${(err as Error).message}`); }
+        }
+        if (params.sl) {
+          try { await client.placeTrigger(targetMarket, targetSide, params.sl as number, true); }
+          catch (err) { triggerNotes.push(`SL attach failed: ${(err as Error).message}`); }
+        }
+      }
+
+      const rows = [
+        { label: 'Existing',   value: c.muted(`${formatUsd(existing.sizeUsd)} @ ${existing.leverage.toFixed(2)}x`) },
+        { label: 'Added size', value: c.long(`+${formatUsd(sizeUsd)}`) },
+        { label: 'Added coll', value: c.long(`+${formatUsd(collateral)}`) },
+        { label: 'New size',   value: c.primary.bold(formatUsd(newSize)) },
+        { label: 'New coll',   value: c.primary.bold(formatUsd(newColl)) },
+        { label: 'New lev',    value: c.primary(`${newLev.toFixed(2)}x`) },
+      ];
+      if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
+      if (params.sl) rows.push({ label: 'Stop Loss',   value: c.short(formatPrice(params.sl as number)) });
+
+      let card = renderCard({
+        status: 'Position Increased',
+        tone: 'open',
+        subtitle: `${c.primary.bold(targetMarket)}  ${sideColor.bold(targetSide.toUpperCase())}  ${DOT}  ${c.muted('merged with existing')}`,
+        columns: 1,
+        rows,
+        url: solscanTx(r.txSignature, client.network),
+      });
+      if (triggerNotes.length > 0) {
+        card += '\n' + triggerNotes.map((n) => `  ${c.warn('⚠')} ${c.muted(n)}`).join('\n') + '\n';
+      }
+      return { success: true, message: card, txSignature: r.txSignature, data: { merged: true, existing, added: { sizeUsd, collateral } } };
+    }
+
+    // No existing position — normal atomic open + (optional) inline TP/SL.
+    const result = await client.openPosition(
+      targetMarket,
+      targetSide,
+      collateral,
+      leverage,
+      params.collateralToken as string | undefined,
+      params.tp as number | undefined,
+      params.sl as number | undefined,
+    );
+
+    const liqStr = result.liquidationPrice && result.liquidationPrice > 0 ? chalk.yellow(formatPrice(result.liquidationPrice)) : chalk.dim('N/A');
+    const rows: Array<{ label: string; value: string }> = [
+      { label: 'Entry', value: chalk.bold(formatPrice(result.entryPrice)) },
+      { label: 'Liquidation', value: liqStr },
+      { label: 'Size', value: chalk.bold(formatUsd(result.sizeUsd)) },
+      { label: 'Collateral', value: formatUsd(collateral) },
+    ];
+    if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
+    if (params.sl) rows.push({ label: 'Stop Loss',   value: c.short(formatPrice(params.sl as number)) });
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Position Opened',
+        tone: 'open',
+        subtitle: marketHeader(targetMarket, String(params.side), leverage),
+        rows,
+        sig: shortSig(result.txSignature),
+        url: solscanTx(result.txSignature, client.network),
+      }),
+      txSignature: result.txSignature,
+      data: { result },
+    };
+  },
+};
+
+export const magicClose: ToolDefinition = {
+  name: 'magicClose',
+  description: 'Close a position by symbol. args: market, side, receiveToken?.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    receiveToken: z.string().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const result = await client.closePosition(
+      params.market as string,
+      params.side as TradeSide,
+      params.receiveToken as string | undefined,
+    );
+    const pnlColor = result.pnl >= 0 ? chalk.green : chalk.red;
+    const card = renderCard({
+      status: 'Position Closed',
+      tone: 'close',
+      subtitle: marketHeader(String(params.market), String(params.side)),
+      rows: [{ label: 'PnL', value: chalk.bold(pnlColor(formatUsd(result.pnl))) }],
+      sig: shortSig(result.txSignature),
+      url: solscanTx(result.txSignature, client.network),
+    });
+    return {
+      success: true,
+      message: card,
+      txSignature: result.txSignature,
+      data: { result },
+    };
+  },
+};
+
+export const magicAddCollateral: ToolDefinition = {
+  name: 'magicAddCollateral',
+  description: 'Add USDC collateral to an open position. args: market, side, amount (USDC).',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    amount: z.number().positive(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const result = await client.addCollateral(params.market as string, params.side as TradeSide, params.amount as number);
+    const sym = String(params.market).toUpperCase();
+    const sideStr = String(params.side);
+    const sideColor = sideStr === 'long' ? c.long : c.short;
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Collateral Added',
+        tone: 'open',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        columns: 1,
+        rows: [{ label: 'Amount', value: c.long(`+${formatUsd(params.amount as number)}`) }],
+        url: solscanTx(result.txSignature, client.network),
+      }),
+      txSignature: result.txSignature,
+    };
+  },
+};
+
+export const magicRemoveCollateral: ToolDefinition = {
+  name: 'magicRemoveCollateral',
+  description: 'Remove USD collateral from an open position. args: market, side, amount (USD).',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    amount: z.number().positive(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const result = await client.removeCollateral(
+      params.market as string,
+      params.side as TradeSide,
+      params.amount as number,
+    );
+    const sym = String(params.market).toUpperCase();
+    const sideStr = String(params.side);
+    const sideColor = sideStr === 'long' ? c.long : c.short;
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Collateral Removed',
+        tone: 'close',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        columns: 1,
+        rows: [{ label: 'Amount', value: c.short(`-${formatUsd(params.amount as number)}`) }],
+        url: solscanTx(result.txSignature, client.network),
+      }),
+      txSignature: result.txSignature,
+    };
+  },
+};
+
+/**
+ * Report the spot price for a market via the on-chain oracle, plus the oracle
+ * account pubkey so the user can cross-check on Solscan/Pyth/etc.
+ */
+export const magicPrice: ToolDefinition = {
+  name: 'magicPrice',
+  description: 'Query on-chain oracle price for a market and show the oracle account so it can be verified externally.',
+  parameters: z.object({ market: z.string() }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const sym = String(params.market).toUpperCase();
+    const cust = client.poolConfig.custodies.find((c) => c.symbol === sym);
+    if (!cust) {
+      return { success: false, message: `Unknown market '${sym}'. Run \`markets\` to see available symbols.` };
+    }
+    const price = await client.fetchOraclePrice(sym).catch((err) => {
+      throw new Error(`oracle read failed: ${(err as Error).message}`);
+    });
+    const lines = [
+      '',
+      chalk.cyan(`  ${sym} on Pool.0`),
+      chalk.dim('  ─────────────────'),
+      `  Spot Price:        ${formatPrice(price)}`,
+      `  Custody:           ${cust.custodyAccount.toBase58()}`,
+      `    → solscan:       ${solscanAcct(cust.custodyAccount.toBase58(), client.network)}`,
+      `  Internal Oracle:   ${cust.intOracleAccount.toBase58()}`,
+      `    → solscan:       ${solscanAcct(cust.intOracleAccount.toBase58(), client.network)}`,
+      `  External Oracle:   ${cust.extOracleAccount.toBase58()}  ${chalk.dim(`(${cust.pythTicker})`)}`,
+      `    → solscan:       ${solscanAcct(cust.extOracleAccount.toBase58(), client.network)}`,
+      '',
+      chalk.dim('  Cross-check: paste the oracle account into pyth.network or solscan to see the same price.'),
+      '',
+    ];
+    return { success: true, message: lines.join('\n'), data: { symbol: sym, price, custody: cust.custodyAccount.toBase58() } };
+  },
+};
+
+/**
+ * Show the user's vault state per token: gross deposit, locked in positions,
+ * and what's actually available for new trades. Faster + more focused than
+ * `magic verify` which is the full audit view.
+ */
+export const magicVault: ToolDefinition = {
+  name: 'magicVault',
+  description: 'Show vault balance per token (deposits, locked, available).',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const balances = await client.getAvailableBalances();
+    const sep = chalk.dim('  ─────────────────────────────────────');
+
+    if (balances.size === 0) {
+      return {
+        success: true,
+        message: [
+          '',
+          chalk.cyan('  💰 Vault'),
+          sep,
+          chalk.dim('  empty — run `deposit USDC <amount>` to fund'),
+          '',
+        ].join('\n'),
+      };
+    }
+
+    // Vault — show ONLY the available (free-to-trade) balance per token.
+    // Earlier versions showed gross deposits + a utilization bar, but that
+    // was confusing when phantom debits / withdraw-pending state appeared.
+    let totalAvailUsd = 0;
+    const rows: Array<{ label: string; value: string }> = [];
+    for (const [sym, bal] of balances) {
+      const dec = bal.decimals;
+      const fmt = (n: number) => (dec === 6 ? n.toFixed(2) : n.toFixed(6));
+      const isStable = client.poolConfig.tokens.find((t) => t.symbol === sym)?.isStable;
+      if (isStable) totalAvailUsd += bal.available;
+      const value = bal.available > 0.0001
+        ? c.primary.bold(isStable ? `$${fmt(bal.available)}` : fmt(bal.available))
+        : c.faint(isStable ? '$0.00' : '0.0000');
+      rows.push({ label: sym, value });
+    }
+    rows.push({ label: '', value: '' });
+    rows.push({
+      label: 'Stable USD',
+      value: `${c.primary.bold(formatUsd(totalAvailUsd))} ${c.muted('available')}`,
+    });
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Vault',
+        tone: 'info',
+        subtitle: `${DIAMOND}  ${c.muted(`${balances.size} tokens · ${client.network}`)}`,
+        rows,
+        columns: 1,
+      }),
+      data: { balances: Object.fromEntries(balances) },
+    };
+  },
+};
+
+/**
+ * Account view — Flash Account (basket) balances side-by-side with wallet
+ * balances, the CLI mirror of the V2 UI's Account tab. The "actions" are the
+ * existing `deposit` / `withdraw` verbs you already type.
+ */
+export const magicAccount: ToolDefinition = {
+  name: 'magicAccount',
+  description: 'Show Flash Account (basket) and wallet balances side-by-side per token.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const [basket, walletBalances] = await Promise.all([
+      client.getAvailableBalances(),
+      context.walletManager.getTokenBalances().catch(() => ({ sol: 0, tokens: [] })),
+    ]);
+
+    // Index wallet by symbol; SOL comes back separately as `sol` (in SOL).
+    const walletBySymbol = new Map<string, number>();
+    walletBySymbol.set('SOL', walletBalances.sol);
+    if (walletBalances.tokens) {
+      for (const t of walletBalances.tokens) {
+        // WSOL → SOL aggregation (a wrapped SOL ATA still represents SOL).
+        const sym = t.symbol === 'WSOL' ? 'SOL' : t.symbol;
+        walletBySymbol.set(sym, (walletBySymbol.get(sym) ?? 0) + t.amount);
+      }
+    }
+
+    // Mirror the V2 UI's Account tab — only show tokens that are actually
+    // depositable as collateral. These are the unique LOCK custodies referenced
+    // by the pool's markets (e.g. USDC, SOL, BTC, HYPE, ZEC, SPY). Pure trade-
+    // only custodies (AAPL, AMZN, EUR, etc.) are noise here because you can't
+    // deposit/withdraw them.
+    const lockCustodies = new Set<string>();
+    for (const m of client.poolConfig.markets) {
+      const lockCu = client.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(m.collateralCustody));
+      if (lockCu) lockCustodies.add(lockCu.symbol);
+    }
+    const poolSymbols = [...lockCustodies];
+    const stableSet = new Set(
+      client.poolConfig.custodies.filter((cu) => cu.isStable).map((cu) => cu.symbol),
+    );
+    const sorted = poolSymbols.sort((a, b) => {
+      const aS = stableSet.has(a) ? 0 : 1;
+      const bS = stableSet.has(b) ? 0 : 1;
+      return aS - bS || a.localeCompare(b);
+    });
+
+    // Per-token brand colors — picks up the V2 UI's vibe (USDC teal, SOL purple,
+    // BTC orange, etc.). Falls back to primary white for unknown symbols.
+    const TOKEN_COLOR: Record<string, (s: string) => string> = {
+      USDC: c.cyan, USDT: c.cyan,
+      SOL:  c.purple, ETH: c.blue, BTC: c.warn,
+      HYPE: c.lime,
+      SPY:  c.short, AAPL: c.short, AMZN: c.short, NVDA: c.short, TSLA: c.short,
+      ZEC:  c.yellow, BNB: c.yellow,
+      XAU:  c.yellow, XAG: c.muted,
+    };
+    const colorFor = (sym: string): ((s: string) => string) => TOKEN_COLOR[sym] ?? c.primary;
+
+    const fmt = (n: number, decimals: number, isStable: boolean): string => {
+      if (!Number.isFinite(n) || n === 0) {
+        return c.faint(isStable ? '$0.00' : '0.0000');
+      }
+      const txt = isStable ? `$${n.toFixed(2)}` : n.toFixed(decimals === 6 ? 2 : 6);
+      return c.primary.bold(txt);
+    };
+
+    // Column widths: vlen-aware via `pad` so ANSI codes don't break alignment.
+    const COL_TOKEN = 12;
+    const COL_FLASH = 22;
+    const COL_WALLET = 18;
+
+    // Build the table as a single multi-line string (one card row), so the
+    // accent bar sits flush left and we don't pay LABEL_W's 14-char gutter.
+    const tableLines: string[] = [];
+    tableLines.push(
+      pad(c.muted('Token'), COL_TOKEN) +
+      pad(c.muted('Flash Account'), COL_FLASH) +
+      c.muted('Wallet'),
+    );
+    tableLines.push(c.faint('─'.repeat(COL_TOKEN + COL_FLASH + COL_WALLET)));
+    for (const sym of sorted) {
+      const cust = client.poolConfig.custodies.find((cu) => cu.symbol === sym)!;
+      const isStable = !!cust.isStable;
+      const decimals = cust.decimals;
+      const bal = basket.get(sym);
+      const flashAvail = bal?.available ?? 0;
+      const wallet = walletBySymbol.get(sym) ?? 0;
+      const dot = colorFor(sym)('●');
+      tableLines.push(
+        pad(`${dot}  ${colorFor(sym).bind(null)(sym)}`, COL_TOKEN) +
+        pad(fmt(flashAvail, decimals, isStable), COL_FLASH) +
+        fmt(wallet, decimals, isStable),
+      );
+    }
+
+    // Each table line becomes its own card row with empty label so the accent
+    // bar precedes free-form text without the 14-char label gutter.
+    const rows: { label: string; value: string }[] = tableLines.map((line) => ({
+      label: '',
+      value: line,
+    }));
+    rows.push({ label: '', value: '' });
+    rows.push({
+      label: '',
+      value: `${c.long('⇣')}  ${c.long('deposit')}  ${c.muted('<token> <amount>')}     ${c.faint('wallet → Flash Account')}`,
+    });
+    rows.push({
+      label: '',
+      value: `${c.short('⇡')}  ${c.short('withdraw')} ${c.muted('<token> <amount>')}     ${c.faint('Flash Account → wallet')}`,
+    });
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Account',
+        tone: 'info',
+        subtitle: `${DIAMOND}  ${c.muted(`V2 mode · ${client.poolConfig.poolName}`)}`,
+        columns: 1,
+        rows,
+      }),
+      data: {
+        flashAccount: Object.fromEntries(basket),
+        wallet: Object.fromEntries(walletBySymbol),
+      },
+    };
+  },
+};
+
+export const magicReverse: ToolDefinition = {
+  name: 'magicReverse',
+  description: 'Close current position and open opposite side. args: market, side; collateral & leverage default to existing position.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    collateral: z.number().positive().optional(),
+    leverage: z.number().positive().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+
+    let collateral = params.collateral as number | undefined;
+    let leverage = params.leverage as number | undefined;
+    if (collateral === undefined || leverage === undefined) {
+      const target = String(params.market).toUpperCase();
+      const targetSide = String(params.side).toLowerCase() as TradeSide;
+      const matches = (positions: Awaited<ReturnType<typeof client.getPositions>>) =>
+        positions.find(
+          (p) => p.market.toUpperCase() === target && String(p.side).toLowerCase() === targetSide,
+        );
+
+      let positions = await client.getPositions();
+      let existing = matches(positions);
+      // Only retry when the basket was empty — that's the ER-replication race.
+      // If positions came back populated but didn't match, retry won't help.
+      if (!existing && positions.length === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        positions = await client.getPositions();
+        existing = matches(positions);
+      }
+      if (!existing) {
+        const summary = positions.length === 0
+          ? 'basket appears empty (ER may be lagging — try again in a moment)'
+          : `basket has ${positions.length}: ${positions.map((p) => `${p.market}/${p.side}`).join(', ')}`;
+        return {
+          success: false,
+          message: `No open ${params.side} position on ${target}. ${summary}. Or pass collateral & leverage explicitly.`,
+        };
+      }
+      collateral ??= existing.collateralUsd;
+      leverage ??= existing.sizeUsd / existing.collateralUsd;
+    }
+
+    const result = await client.reversePositionAtomic(
+      params.market as string,
+      params.side as TradeSide,
+      collateral,
+      leverage,
+    );
+
+    const market = String(params.market).toUpperCase();
+    const oldSideUpper = String(params.side).toUpperCase();
+    const newSideUpper = result.newSide.toUpperCase();
+    const sideColor = result.newSide === 'long' ? c.long : c.short;
+    const subtitle = `${c.muted(oldSideUpper)} ${c.muted('→')} ${sideColor.bold(newSideUpper)} ${DOT} ${c.muted(`${leverage.toFixed(2)}x`)}`;
+    const liq = result.liquidationPrice > 0 ? c.warn(`$${result.liquidationPrice.toFixed(4)}`) : c.muted('—');
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Position Reversed',
+        tone: 'info',
+        subtitle: `${c.primary.bold(market)}  ${subtitle}`,
+        columns: 1,
+        rows: [
+          { label: 'Entry',       value: c.primary(`$${result.entryPrice.toFixed(4)}`) },
+          { label: 'Liquidation', value: liq },
+          { label: 'Size',        value: c.primary(formatUsd(result.sizeUsd)) },
+          { label: 'Collateral',  value: c.primary(formatUsd(collateral)) },
+        ],
+        url: solscanTx(result.txSignature, client.network),
+      }),
+      txSignature: result.txSignature,
+    };
+  },
+};
+
+export const magicPartialClose: ToolDefinition = {
+  name: 'magicPartialClose',
+  description: 'Close part of a position. args: market, side, sizeUsd OR sizePercent.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    sizeUsd: z.number().positive().optional(),
+    sizePercent: z.number().positive().max(100).optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const market = params.market as string;
+    const side = params.side as TradeSide;
+
+    // Resolve size — explicit USD wins; otherwise compute from percent of
+    // the existing position's current size.
+    let sizeUsd = params.sizeUsd as number | undefined;
+    if (sizeUsd === undefined) {
+      const pct = params.sizePercent as number | undefined;
+      if (pct === undefined) {
+        return { success: false, message: 'Specify either `sizeUsd` or `sizePercent`. e.g. `partial SOL long 5` or `close 50% of SOL long`.' };
+      }
+      const positions = await client.getPositions();
+      const existing = positions.find(
+        (p) => p.market.toUpperCase() === market.toUpperCase() && String(p.side).toLowerCase() === side,
+      );
+      if (!existing) {
+        return { success: false, message: `No open ${side} position on ${market.toUpperCase()} to partial-close.` };
+      }
+      sizeUsd = (existing.sizeUsd * pct) / 100;
+      if (sizeUsd <= 0) return { success: false, message: `Computed close size is zero (position size $${existing.sizeUsd.toFixed(2)}, ${pct}%).` };
+    }
+
+    const r = await client.decreasePosition(market, side, sizeUsd);
+    const sym = market.toUpperCase();
+    const sideColor = side === 'long' ? c.long : c.short;
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Position Partial Close',
+        tone: 'close',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(side.toUpperCase())}`,
+        columns: 1,
+        rows: [{ label: 'Closed', value: c.short(`-${formatUsd(sizeUsd)}`) }],
+        url: solscanTx(r.txSignature, client.network),
+      }),
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+export const magicCloseAll: ToolDefinition = {
+  name: 'magicCloseAll',
+  description: 'Close every open position at market.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const positions = await client.getPositions();
+    if (positions.length === 0) {
+      return {
+        success: true,
+        message: renderCard({
+          status: 'Close All',
+          tone: 'info',
+          subtitle: c.muted('no open positions'),
+          columns: 1,
+          rows: [{ label: '', value: c.muted('Nothing to close.') }],
+        }),
+      };
+    }
+    const results: { market: string; side: string; ok: boolean; sig?: string; reason?: string }[] = [];
+    for (const p of positions) {
+      try {
+        const r = await client.closePosition(p.market, p.side as TradeSide);
+        results.push({ market: p.market, side: p.side, ok: true, sig: r.txSignature });
+      } catch (err) {
+        results.push({ market: p.market, side: p.side, ok: false, reason: (err as Error).message });
+      }
+    }
+    const ok = results.filter((r) => r.ok).length;
+    const failed = results.length - ok;
+    const rows = results.map((r) => {
+      const sideColor = r.side === 'long' ? c.long : c.short;
+      const status = r.ok ? c.long('✔ closed') : c.short(`✖ ${r.reason ?? 'failed'}`);
+      return {
+        label: `${c.primary.bold(r.market.padEnd(7))} ${sideColor.bold(r.side.toUpperCase())}`,
+        value: status,
+      };
+    });
+    return {
+      success: failed === 0,
+      message: renderCard({
+        status: failed === 0 ? 'All Closed' : 'Close All Partial',
+        tone: failed === 0 ? 'close' : 'warn',
+        subtitle: `${DIAMOND}  ${c.muted(`${ok}/${results.length} closed${failed ? ` · ${failed} failed` : ''}`)}`,
+        columns: 1,
+        rows,
+      }),
+      data: { results },
+    };
+  },
+};
+
+export const magicIncrease: ToolDefinition = {
+  name: 'magicIncrease',
+  description: 'Add to position size. args: market, side, sizeUsd, addCollateralUsd?.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    sizeUsd: z.number().positive(),
+    addCollateralUsd: z.number().nonnegative().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const r = await client.increasePosition(
+      params.market as string,
+      params.side as TradeSide,
+      params.sizeUsd as number,
+      (params.addCollateralUsd as number | undefined) ?? 0,
+    );
+    const sym = String(params.market).toUpperCase();
+    const sideStr = String(params.side);
+    const sideColor = sideStr === 'long' ? c.long : c.short;
+    const rows = [
+      { label: 'Added size', value: c.long(`+${formatUsd(params.sizeUsd as number)}`) },
+    ];
+    if (params.addCollateralUsd) {
+      rows.push({ label: 'Added collateral', value: c.long(`+${formatUsd(params.addCollateralUsd as number)}`) });
+    }
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Position Increased',
+        tone: 'open',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        columns: 1,
+        rows,
+        url: solscanTx(r.txSignature, client.network),
+      }),
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+export const magicPlaceLimit: ToolDefinition = {
+  name: 'magicPlaceLimit',
+  description: 'Place a limit order. args: market, side, limitPrice, collateral, leverage, tp?, sl?',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    limitPrice: z.number().positive(),
+    collateral: z.number().positive(),
+    leverage: z.number().positive(),
+    tp: z.number().positive().optional(),
+    sl: z.number().positive().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const r = await client.placeLimit(
+      params.market as string,
+      params.side as TradeSide,
+      params.limitPrice as number,
+      params.collateral as number,
+      params.leverage as number,
+      params.tp as number | undefined,
+      params.sl as number | undefined,
+    );
+    const market = String(params.market).toUpperCase();
+    const sideStr = String(params.side);
+    const sideColor = sideStr === 'long' ? c.long : c.short;
+    const lev = params.leverage as number;
+    const subtitle = `${c.primary.bold(market)}  ${sideColor.bold(sideStr.toUpperCase())} ${DOT} ${c.muted(`${lev}x`)}`;
+
+    const rows: Array<{ label: string; value: string }> = [
+      { label: 'Limit Price',  value: c.primary(formatPrice(params.limitPrice as number)) },
+      { label: 'Collateral',   value: c.primary(formatUsd(params.collateral as number)) },
+      { label: 'Size',         value: c.primary(formatUsd((params.collateral as number) * lev)) },
+    ];
+    if (params.tp) rows.push({ label: 'Take Profit',  value: c.long(formatPrice(params.tp as number)) });
+    if (params.sl) rows.push({ label: 'Stop Loss',    value: c.short(formatPrice(params.sl as number)) });
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Limit Order Placed',
+        tone: 'open',
+        subtitle,
+        columns: 1,
+        rows,
+        url: solscanTx(r.txSignature, client.network),
+      }),
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+/**
+ * Last `orders` listing — cached so the user can `cancel <N>` by global index
+ * without re-typing market/side/orderId. Repopulated every time `orders` runs.
+ */
+interface CachedOrder {
+  market: string;
+  side: 'long' | 'short';
+  kind: 'LIMIT' | 'TP' | 'SL';
+  price: number;
+  size: number;
+  /** Per-kind order index on the program's basket slot (NOT the display index). */
+  orderId: number;
+}
+let lastListedOrders: CachedOrder[] = [];
+
+export const magicOrders: ToolDefinition = {
+  name: 'magicOrders',
+  description: 'Show open limit orders + take-profit / stop-loss triggers across all markets.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const basket = (await client.fetchBasket()) as
+      | { orders?: Array<{ market: PublicKey; order: {
+          limitOrders?: Array<{ limitPrice: { price: BN; exponent: number }; sizeUsd?: BN; sizeAmount?: BN; takeProfitPrice?: { price: BN; exponent: number }; stopLossPrice?: { price: BN; exponent: number } }>;
+          stopLossOrders?: Array<{ triggerPrice: { price: BN; exponent: number }; sizeUsd?: BN; sizeAmount?: BN }>;
+          takeProfitOrders?: Array<{ triggerPrice: { price: BN; exponent: number }; sizeUsd?: BN; sizeAmount?: BN }>;
+        } }> }
+      | null;
+
+    const slots = (basket?.orders ?? []) as NonNullable<typeof basket>['orders'];
+    const items: { market: string; side: 'long' | 'short'; kind: 'LIMIT' | 'TP' | 'SL'; price: number; size: number; orderId: number; tp?: number; sl?: number }[] = [];
+
+    if (slots) {
+      for (const slot of slots) {
+        const marketCfg = client.poolConfig.markets.find((m) => m.marketAccount.equals(slot.market));
+        if (!marketCfg) continue;
+        const targetCustody = client.poolConfig.custodies.find((c) => c.custodyAccount.equals(marketCfg.targetCustody));
+        if (!targetCustody) continue;
+        const sym = targetCustody.symbol;
+        const side = (typeof marketCfg.side === 'string' ? marketCfg.side : Object.keys(marketCfg.side as object)[0]) as 'long' | 'short';
+        const decimals = targetCustody.decimals;
+
+        (slot.order.limitOrders ?? []).forEach((o, orderId) => {
+          const price = priceToNumberLocal(o.limitPrice);
+          if (price <= 0) return;
+          const sizeUsd = o.sizeUsd ? Number(o.sizeUsd) / 1e6 : (o.sizeAmount ? (Number(o.sizeAmount) / 10 ** decimals) * price : 0);
+          const tp = o.takeProfitPrice ? priceToNumberLocal(o.takeProfitPrice) : 0;
+          const sl = o.stopLossPrice ? priceToNumberLocal(o.stopLossPrice) : 0;
+          items.push({ market: sym, side, kind: 'LIMIT', price, size: sizeUsd, orderId, tp: tp > 0 ? tp : undefined, sl: sl > 0 ? sl : undefined });
+        });
+        (slot.order.takeProfitOrders ?? []).forEach((o, orderId) => {
+          const price = priceToNumberLocal(o.triggerPrice);
+          if (price <= 0) return;
+          const sizeUsd = o.sizeUsd ? Number(o.sizeUsd) / 1e6 : (o.sizeAmount ? (Number(o.sizeAmount) / 10 ** decimals) * price : 0);
+          items.push({ market: sym, side, kind: 'TP', price, size: sizeUsd, orderId });
+        });
+        (slot.order.stopLossOrders ?? []).forEach((o, orderId) => {
+          const price = priceToNumberLocal(o.triggerPrice);
+          if (price <= 0) return;
+          const sizeUsd = o.sizeUsd ? Number(o.sizeUsd) / 1e6 : (o.sizeAmount ? (Number(o.sizeAmount) / 10 ** decimals) * price : 0);
+          items.push({ market: sym, side, kind: 'SL', price, size: sizeUsd, orderId });
+        });
+      }
+    }
+
+    if (items.length === 0) {
+      lastListedOrders = [];
+      return {
+        success: true,
+        message: renderCard({
+          status: 'Orders',
+          tone: 'info',
+          subtitle: c.muted('no open orders'),
+          columns: 1,
+          rows: [{ label: '', value: c.muted('Place one with: limit SOL long 80 50 2 set tp 100 sl 70') }],
+        }),
+      };
+    }
+
+    items.sort((a, b) => a.market.localeCompare(b.market) || a.kind.localeCompare(b.kind) || a.orderId - a.orderId);
+    // Cache the GLOBAL-display order so `cancel <N>` resolves N to the right item.
+    lastListedOrders = items.map((o) => ({ market: o.market, side: o.side, kind: o.kind, price: o.price, size: o.size, orderId: o.orderId }));
+
+    const rows = items.map((o, displayIdx) => {
+      const sideColor = o.side === 'long' ? c.long : c.short;
+      const kindColor = o.kind === 'LIMIT' ? c.cyan : o.kind === 'TP' ? c.long : c.short;
+      const meta = [
+        `${c.muted('size')} ${c.primary(formatUsd(o.size))}`,
+        ...(o.tp ? [`${c.muted('tp')} ${c.long(`$${o.tp.toFixed(4)}`)}`] : []),
+        ...(o.sl ? [`${c.muted('sl')} ${c.short(`$${o.sl.toFixed(4)}`)}`] : []),
+      ].join('  ');
+      return {
+        label: `${c.cyan.bold(String(displayIdx).padStart(2))}  ${o.market}`,
+        value: `${kindColor.bold(o.kind.padEnd(5))} ${sideColor.bold(o.side.toUpperCase().padEnd(5))} ${c.muted('@')} ${c.primary(`$${o.price.toFixed(4)}`)}  ${meta}`,
+      };
+    });
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Orders',
+        tone: 'info',
+        subtitle: `${DIAMOND}  ${c.muted(`${items.length} open`)} ${DOT} ${c.muted('cancel <N> · cancel all')}`,
+        columns: 1,
+        rows,
+      }),
+      data: { orders: items },
+    };
+  },
+};
+
+// ─── Cancel by index ────────────────────────────────────────────────────────
+
+/**
+ * `cancel <N>` / `cancel all` — removes orders from the basket using the
+ * indices shown by the most recent `orders` listing. No need to re-type
+ * market / side / orderId. Bundles multiple cancels into a single ER tx.
+ */
+export const magicCancel: ToolDefinition = {
+  name: 'magicCancel',
+  description: 'Cancel an order by display index (from `orders`). Use `cancel all` to clear every open order.',
+  parameters: z.object({
+    target: z.union([z.string(), z.number()]).optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const target = params.target;
+    if (target === undefined) {
+      return {
+        success: false,
+        message: 'Run `orders` first, then `cancel <N>` (where N is the index shown), or `cancel all`.',
+      };
+    }
+    if (lastListedOrders.length === 0) {
+      return { success: false, message: 'No cached order list. Run `orders` first to see indices.' };
+    }
+
+    // Resolve target → indices into lastListedOrders
+    let indices: number[];
+    const tStr = String(target).toLowerCase().trim();
+    if (tStr === 'all' || tStr === '*') {
+      indices = lastListedOrders.map((_, i) => i);
+    } else if (/^\d+$/.test(tStr)) {
+      const n = parseInt(tStr, 10);
+      if (n < 0 || n >= lastListedOrders.length) {
+        return {
+          success: false,
+          message: `Index ${n} out of range — last \`orders\` showed ${lastListedOrders.length} items (0..${lastListedOrders.length - 1}).`,
+        };
+      }
+      indices = [n];
+    } else if (/^\d+\s*(?:\.\.|-|to|,)\s*\d+$/i.test(tStr)) {
+      // Range: `0..4`, `0-4`, `0 to 4`, `0,4`
+      const [a, b] = tStr.split(/\.\.|-|to|,/i).map((s) => parseInt(s.trim(), 10));
+      const lo = Math.min(a, b), hi = Math.max(a, b);
+      indices = [];
+      for (let i = lo; i <= hi && i < lastListedOrders.length; i++) indices.push(i);
+    } else {
+      return {
+        success: false,
+        message: `Couldn't parse \`${target}\`. Use \`cancel <N>\`, \`cancel all\`, or \`cancel 0..4\`.`,
+      };
+    }
+
+    const client = buildMagicClient(context);
+    const results: { idx: number; ok: boolean; reason?: string; sig?: string }[] = [];
+    for (const i of indices) {
+      const o = lastListedOrders[i];
+      try {
+        if (o.kind === 'LIMIT') {
+          const r = await client.cancelLimit(o.market, o.side as TradeSide, o.orderId);
+          results.push({ idx: i, ok: true, sig: r.txSignature });
+        } else {
+          const r = await client.cancelTrigger(o.market, o.orderId, o.kind === 'SL');
+          results.push({ idx: i, ok: true, sig: r.txSignature });
+        }
+      } catch (err) {
+        results.push({ idx: i, ok: false, reason: (err as Error).message });
+      }
+    }
+
+    const ok = results.filter((r) => r.ok).length;
+    const failed = results.filter((r) => !r.ok);
+    const rows = results.map((r) => {
+      const o = lastListedOrders[r.idx];
+      const status = r.ok ? c.long('✔ cancelled') : c.short(`✖ ${r.reason ?? 'failed'}`);
+      const desc = `${o.kind.padEnd(5)} ${o.side.toUpperCase().padEnd(5)} ${o.market}  @ $${o.price.toFixed(4)}`;
+      return { label: `${c.cyan.bold(String(r.idx).padStart(2))}  ${desc}`, value: status };
+    });
+    // Invalidate cache so the next cancel needs a fresh `orders` (indices shifted).
+    lastListedOrders = [];
+
+    return {
+      success: failed.length === 0,
+      message: renderCard({
+        status: failed.length === 0 ? 'Orders Cancelled' : 'Cancel Partial',
+        tone: failed.length === 0 ? 'close' : 'warn',
+        subtitle: `${DIAMOND}  ${c.muted(`${ok}/${results.length} cancelled${failed.length ? ` · ${failed.length} failed` : ''}`)}`,
+        columns: 1,
+        rows,
+      }),
+      data: { results },
+    };
+  },
+};
+
+function priceToNumberLocal(p: { price: BN; exponent: number } | undefined): number {
+  if (!p) return 0;
+  return Number(p.price) * Math.pow(10, p.exponent);
+}
+
+export const magicCancelLimit: ToolDefinition = {
+  name: 'magicCancelLimit',
+  description: 'Cancel a limit order. args: market, side, orderId.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    orderId: z.number().int().nonnegative(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const r = await client.cancelLimit(params.market as string, params.side as TradeSide, params.orderId as number);
+    return {
+      success: true,
+      message: `✓ Cancelled limit order #${params.orderId}\n  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+export const magicCancelTrigger: ToolDefinition = {
+  name: 'magicCancelTrigger',
+  description: 'Cancel a TP or SL trigger order. args: market, isStopLoss, orderId? (auto-resolved from basket if omitted).',
+  parameters: z.object({
+    market: z.string(),
+    // Optional — when omitted, we read the basket and find the first matching trigger.
+    orderId: z.number().int().nonnegative().optional(),
+    isStopLoss: z.boolean(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const market = String(params.market).toUpperCase();
+    let orderId = params.orderId as number | undefined;
+
+    // Auto-resolve orderId by reading the basket. Picks the first non-empty
+    // matching (TP or SL) slot for this market across both sides.
+    if (orderId === undefined) {
+      const basket = (await client.fetchBasket()) as
+        | { orders?: Array<{
+            market: PublicKey;
+            order: {
+              stopLossOrders?: Array<{ triggerPrice?: { price: BN; exponent: number }; sizeAmount?: BN }>;
+              takeProfitOrders?: Array<{ triggerPrice?: { price: BN; exponent: number }; sizeAmount?: BN }>;
+            };
+          }> }
+        | null;
+      const slots = basket?.orders ?? [];
+      let found: number | undefined;
+      for (const slot of slots) {
+        const cfg = client.poolConfig.markets.find((m) => m.marketAccount.equals(slot.market));
+        if (!cfg) continue;
+        const target = client.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(cfg.targetCustody));
+        if (target?.symbol !== market) continue;
+        const arr = (params.isStopLoss as boolean) ? slot.order.stopLossOrders : slot.order.takeProfitOrders;
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i++) {
+          const o = arr[i];
+          const sz = o.sizeAmount;
+          const isEmpty = !sz || (typeof sz.isZero === 'function' && sz.isZero());
+          if (!isEmpty) { found = i; break; }
+        }
+        if (found !== undefined) break;
+      }
+      if (found === undefined) {
+        const label = (params.isStopLoss as boolean) ? 'stop-loss' : 'take-profit';
+        return { success: false, message: `No active ${label} trigger on ${market} to cancel.` };
+      }
+      orderId = found;
+    }
+
+    const r = await client.cancelTrigger(market, orderId, params.isStopLoss as boolean);
+    const label = params.isStopLoss ? 'stop-loss' : 'take-profit';
+    return {
+      success: true,
+      message: `✓ Cancelled ${label} #${orderId} on ${market}\n  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+export const magicLiquidate: ToolDefinition = {
+  name: 'magicLiquidate',
+  description: 'Liquidate an underwater position. args: positionOwner (pubkey), market, side.',
+  parameters: z.object({
+    positionOwner: z.string(),
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const r = await client.liquidatePosition(
+      new PublicKey(params.positionOwner as string),
+      params.market as string,
+      params.side as TradeSide,
+    );
+    return {
+      success: true,
+      message: [
+        '',
+        chalk.green('  Liquidation Sent'),
+        chalk.dim('  ─────────────────'),
+        `  Owner:    ${chalk.dim(String(params.positionOwner).slice(0, 8) + '…')}`,
+        `  Market:   ${chalk.cyan(String(params.market).toUpperCase())} ${chalk.bold(String(params.side))}`,
+        `  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+        '',
+      ].join('\n'),
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+export const magicTriggerOrder: ToolDefinition = {
+  name: 'magicTriggerOrder',
+  description: 'Place TP or SL on a position. args: market, side?, price, isStopLoss, sizeUsd?',
+  parameters: z.object({
+    market: z.string(),
+    // Side optional — auto-detected from open positions if omitted.
+    side: z.enum(['long', 'short']).optional(),
+    price: z.number().positive(),
+    isStopLoss: z.boolean(),
+    sizeUsd: z.number().positive().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const market = String(params.market).toUpperCase();
+    let side = params.side as TradeSide | undefined;
+    if (!side) {
+      const positions = await client.getPositions();
+      const matches = positions.filter((p) => p.market.toUpperCase() === market);
+      if (matches.length === 0) {
+        return { success: false, message: `No open position on ${market} — specify a side: ${params.isStopLoss ? 'sl' : 'tp'} ${market} long ${params.price} or ${params.isStopLoss ? 'sl' : 'tp'} ${market} short ${params.price}` };
+      }
+      if (matches.length > 1) {
+        return { success: false, message: `Both long AND short open on ${market} — specify which: ${params.isStopLoss ? 'sl' : 'tp'} ${market} long ${params.price} or ${params.isStopLoss ? 'sl' : 'tp'} ${market} short ${params.price}` };
+      }
+      side = String(matches[0].side).toLowerCase() as TradeSide;
+    }
+    const r = await client.placeTrigger(
+      market,
+      side,
+      params.price as number,
+      params.isStopLoss as boolean,
+      params.sizeUsd as number | undefined,
+    );
+    const label = params.isStopLoss ? 'Stop Loss' : 'Take Profit';
+    const sideStr = String(side);
+    const sideColor = sideStr === 'long' ? c.long : c.short;
+    return {
+      success: true,
+      message: renderCard({
+        status: `${label} Set`,
+        tone: params.isStopLoss ? 'warn' : 'open',
+        subtitle: `${c.primary.bold(market)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        columns: 1,
+        rows: [
+          { label: 'Trigger', value: c.primary(formatPrice(params.price as number)) },
+          { label: 'Size at trigger', value: params.sizeUsd
+            ? c.primary(formatUsd(params.sizeUsd as number))
+            : c.muted('full position') },
+        ],
+        url: solscanTx(r.txSignature, client.network),
+      }),
+      txSignature: r.txSignature,
+    };
+  },
+};
+
+/**
+ * Attach BOTH TP and SL to an existing position in one command. Each trigger
+ * is its own ER tx (the program doesn't have a combined ix), but they're
+ * issued back-to-back with rate-limit-aware spacing.
+ */
+export const magicSetTriggers: ToolDefinition = {
+  name: 'magicSetTriggers',
+  description: 'Attach take-profit and/or stop-loss to an open position in one command.',
+  parameters: z.object({
+    market: z.string(),
+    side: z.enum(['long', 'short']),
+    tp: z.number().positive().optional(),
+    sl: z.number().positive().optional(),
+  }),
+  async execute(params, context): Promise<ToolResult> {
+    if (params.tp === undefined && params.sl === undefined) {
+      return {
+        success: false,
+        message: 'Specify at least one of `tp <price>` or `sl <price>`. e.g. `set SOL long tp 100 sl 70`',
+      };
+    }
+    const client = buildMagicClient(context);
+    const market = params.market as string;
+    const side = params.side as TradeSide;
+    const sigs: { kind: 'TP' | 'SL'; price: number; sig: string }[] = [];
+    const errs: { kind: 'TP' | 'SL'; price: number; reason: string }[] = [];
+
+    if (params.tp !== undefined) {
+      try {
+        const r = await client.placeTrigger(market, side, params.tp as number, false);
+        sigs.push({ kind: 'TP', price: params.tp as number, sig: r.txSignature });
+      } catch (err) {
+        errs.push({ kind: 'TP', price: params.tp as number, reason: (err as Error).message });
+      }
+    }
+    if (params.sl !== undefined) {
+      try {
+        const r = await client.placeTrigger(market, side, params.sl as number, true);
+        sigs.push({ kind: 'SL', price: params.sl as number, sig: r.txSignature });
+      } catch (err) {
+        errs.push({ kind: 'SL', price: params.sl as number, reason: (err as Error).message });
+      }
+    }
+
+    const sym = market.toUpperCase();
+    const sideStr = String(side).toUpperCase();
+    const sideColor = side === 'long' ? c.long : c.short;
+    const subtitle = `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}`;
+    const rows: Array<{ label: string; value: string }> = [];
+    for (const s of sigs) {
+      const color = s.kind === 'TP' ? c.long : c.short;
+      rows.push({
+        label: color.bold(s.kind),
+        value: `${c.primary(`$${s.price.toFixed(4)}`)}  ${c.muted(solscanTx(s.sig, client.network))}`,
+      });
+    }
+    for (const e of errs) {
+      const color = e.kind === 'TP' ? c.long : c.short;
+      rows.push({
+        label: color.bold(e.kind),
+        value: `${c.primary(`$${e.price.toFixed(4)}`)}  ${c.short('✖ ' + e.reason)}`,
+      });
+    }
+
+    return {
+      success: errs.length === 0,
+      message: renderCard({
+        status: errs.length === 0 ? 'Triggers Set' : 'Triggers Partial',
+        tone: errs.length === 0 ? 'open' : 'warn',
+        subtitle,
+        columns: 1,
+        rows,
+      }),
+      data: { sigs, errs },
+    };
+  },
+};
+
+/**
+ * Drain pendingCredits → deposits on the basket. Run this if `magic verify`
+ * shows pendingCredits > 0 — those credits don't count as fully usable until
+ * they're settled into the deposit pool.
+ */
+export const magicSettle: ToolDefinition = {
+  name: 'magicSettle',
+  description: 'Settle pending credits/debits in the basket. args: symbol? (default: settle every custody with pending state).',
+  parameters: z.object({ symbol: z.string().optional() }),
+  async execute(params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const symbol = (params.symbol as string | undefined)?.toUpperCase();
+    if (symbol) {
+      const sig = await client.settleCustody(symbol);
+      return {
+        success: true,
+        message: [
+          '',
+          chalk.green(`  Settled ${symbol}`),
+          chalk.dim('  ─────────────────'),
+          `  TX: ${chalk.dim(shortSig(sig))}  ${chalk.dim(solscanTx(sig, client.network))}`,
+          '',
+        ].join('\n'),
+        txSignature: sig,
+      };
+    }
+    const results = await client.settleAll();
+    if (results.length === 0) {
+      return { success: true, message: 'no pending credits/debits — nothing to settle' };
+    }
+    const lines = ['', chalk.green('  Settle Complete'), chalk.dim('  ─────────────────')];
+    for (const r of results) {
+      if (r.sig) lines.push(`  ${chalk.cyan(r.symbol.padEnd(6))} ${chalk.dim(shortSig(r.sig))}  ${chalk.dim(solscanTx(r.sig, client.network))}`);
+      else lines.push(`  ${chalk.red(r.symbol.padEnd(6))} ${chalk.red('failed:')} ${r.err}`);
+    }
+    lines.push('');
+    return { success: true, message: lines.join('\n'), data: { results } };
+  },
+};
+
+export const magicHistory: ToolDefinition = {
+  name: 'magicHistory',
+  description: 'Show recent magic-mode trade history (local journal).',
+  parameters: z.object({ limit: z.number().int().positive().optional() }),
+  async execute(params, context): Promise<ToolResult> {
+    const kp = context.walletManager.getKeypair();
+    const wallet = kp?.publicKey.toBase58();
+    const limit = (params.limit as number | undefined) ?? 20;
+    const entries = readMagicHistory(limit, wallet);
+    if (entries.length === 0) {
+      return { success: true, message: chalk.dim('  no magic trades recorded yet') };
+    }
+    const lines = ['', chalk.cyan('  📜 Magic History'), chalk.dim('  ─────────────────────────────────────')];
+    for (const e of entries) {
+      const t = new Date(e.ts).toLocaleString();
+      const sym = e.market ? chalk.bold(e.market) : '';
+      const sd = e.side ? (e.side === 'short' ? chalk.red(e.side) : chalk.green(e.side)) : '';
+      const detail =
+        e.collateralUsd !== undefined
+          ? ` $${e.collateralUsd}${e.leverage ? ` ${e.leverage}x` : ''}`
+          : e.sizeUsd !== undefined
+            ? ` $${e.sizeUsd}`
+            : e.triggerPriceUsd !== undefined
+              ? ` @ $${e.triggerPriceUsd}`
+              : '';
+      lines.push(`  ${chalk.dim(t.padEnd(22))}${e.type.padEnd(16)}${sym} ${sd}${detail}  ${chalk.dim(e.txSignature.slice(0, 8) + '…')}`);
+    }
+    lines.push('');
+    return { success: true, message: lines.join('\n'), data: { entries } };
+  },
+};
+
+export const magicDashboard: ToolDefinition = {
+  name: 'magicDashboard',
+  description: 'At-a-glance: vault, positions, ER health, recent trades.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const er = startErHealthMonitor(client['erEndpoint'] ?? 'https://flashtrade.magicblock.app/');
+    void er; // ensure it's running
+    const [balances, portfolio] = await Promise.all([
+      client.getAvailableBalances(),
+      client.getPortfolio(),
+    ]);
+    const recent = readMagicHistory(5, context.walletManager.getKeypair()?.publicKey.toBase58());
+    const health = getErHealthMonitor()?.snapshot();
+    const sep = chalk.dim('  ─────────────────────────────────────');
+    const lines: string[] = [];
+    lines.push('', chalk.cyan('  ⚡ Magic Dashboard'), sep);
+
+    // Vault summary
+    let stableUsd = 0;
+    for (const [sym, b] of balances) {
+      if (client.poolConfig.tokens.find((t) => t.symbol === sym)?.isStable) stableUsd += b.available;
+    }
+    lines.push(`  ${chalk.dim('Vault')}            available stable ${chalk.bold(formatUsd(stableUsd))}`);
+    lines.push(`  ${chalk.dim('Wallet')}           ${chalk.dim(client.walletAddress.slice(0, 8) + '…')}`);
+
+    // Positions summary
+    lines.push('');
+    lines.push(`  ${chalk.dim('Positions')}        ${portfolio.positions.length}`);
+    for (const p of portfolio.positions) {
+      const pnlColor = p.unrealizedPnl >= 0 ? chalk.green : chalk.red;
+      lines.push(
+        `    ${chalk.bold(p.market.padEnd(8))} ${p.side === 'short' ? chalk.red(p.side.padEnd(5)) : chalk.green(p.side.padEnd(5))} ${p.leverage.toFixed(1)}x  size ${formatUsd(p.sizeUsd)}  pnl ${pnlColor(formatUsd(p.unrealizedPnl))}`,
+      );
+    }
+
+    // ER health
+    lines.push('');
+    if (health) {
+      const dot = health.healthy ? chalk.green('●') : chalk.red('●');
+      lines.push(`  ${chalk.dim('ER status')}        ${dot} ${health.healthy ? 'healthy' : 'degraded'}  ${chalk.dim(`${health.lastRttMs}ms`)}${health.consecutiveFailures > 0 ? chalk.red(`  ${health.consecutiveFailures} consecutive failures`) : ''}`);
+    } else {
+      lines.push(`  ${chalk.dim('ER status')}        ${chalk.dim('probe not started yet')}`);
+    }
+
+    // Recent trades
+    if (recent.length > 0) {
+      lines.push('');
+      lines.push(`  ${chalk.dim('Recent')}`);
+      for (const e of recent) {
+        const t = new Date(e.ts).toLocaleTimeString();
+        lines.push(`    ${chalk.dim(t.padEnd(10))} ${e.type.padEnd(14)} ${e.market ?? ''}`);
+      }
+    }
+    lines.push('');
+    return { success: true, message: lines.join('\n'), data: { stableUsd, positions: portfolio.positions, health } };
+  },
+};
+
+export const magicErHealth: ToolDefinition = {
+  name: 'magicErHealth',
+  description: 'Show ER router health (latency, last error, consecutive failures).',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const mon = startErHealthMonitor(client['erEndpoint'] ?? 'https://flashtrade.magicblock.app/');
+    if (mon.snapshot().lastCheckAt === 0) await new Promise((r) => setTimeout(r, 1500));
+    const s = mon.snapshot();
+
+    const dot = s.healthy ? c.long('●') : c.short('●');
+    const statusLabel = s.healthy ? c.long('healthy') : c.short('degraded');
+    const rttColor = s.lastRttMs < 300 ? c.long : s.lastRttMs < 1000 ? c.warn : c.short;
+    const endpoint = s.endpoint.replace(/^https?:\/\//, '').replace(/\/$/, '');
+    const lastCheck = s.lastCheckAt
+      ? new Date(s.lastCheckAt).toLocaleTimeString()
+      : c.muted('pending');
+
+    const rows: Array<{ label: string; value: string }> = [
+      { label: 'Status',     value: `${dot} ${statusLabel}` },
+      { label: 'Endpoint',   value: c.primary(endpoint) },
+      { label: 'RTT',        value: `${rttColor(`${s.lastRttMs}ms`)}` },
+      { label: 'Last block', value: c.primary(String(s.lastBlockHeight)) },
+      { label: 'Last check', value: c.muted(lastCheck) },
+    ];
+    if (s.lastErr) rows.push({ label: 'Last error', value: c.short(s.lastErr) });
+    if (s.consecutiveFailures > 0) {
+      rows.push({ label: 'Failures', value: `${c.short(String(s.consecutiveFailures))} ${c.muted('consecutive')}` });
+    }
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'ER Health',
+        tone: s.healthy ? 'info' : 'error',
+        subtitle: `${DIAMOND}  ${c.muted('MagicBlock router')}`,
+        columns: 1,
+        rows,
+      }),
+      data: { ...s } as Record<string, unknown>,
+    };
+  },
+};
+
+export const magicAlerts: ToolDefinition = {
+  name: 'magicAlerts',
+  description: 'Toggle Telegram/Discord liq-risk alerts. args: action (on|off|status).',
+  parameters: z.object({ action: z.enum(['on', 'off', 'status']) }),
+  async execute(params, context): Promise<ToolResult> {
+    const action = params.action as 'on' | 'off' | 'status';
+    if (action === 'status') {
+      const mon = getMagicAlerts();
+      if (!mon) return { success: true, message: chalk.dim('  alerts: off') };
+      const snap = mon.snapshot();
+      const lines = ['', chalk.cyan('  📡 Magic Alerts'), chalk.dim('  ─────────────────────────────────────')];
+      lines.push(`  Outbound: ${mon.hasOutbound() ? chalk.green('configured') : chalk.yellow('NO webhooks set')}`);
+      lines.push(`  Tracked positions: ${snap.length}`);
+      for (const s of snap) {
+        const lvl = s.level === 'CRITICAL' ? chalk.red(s.level) : s.level === 'WARNING' ? chalk.yellow(s.level) : chalk.green(s.level);
+        lines.push(`    ${chalk.bold(s.key.padEnd(14))} ${lvl}  distance=${(s.lastDistance * 100).toFixed(1)}%`);
+      }
+      lines.push('');
+      return { success: true, message: lines.join('\n') };
+    }
+    if (action === 'off') {
+      stopMagicAlerts();
+      return { success: true, message: chalk.dim('  alerts stopped') };
+    }
+    // action === 'on'
+    const client = buildMagicClient(context);
+    const mon = startMagicAlerts(client);
+    if (!mon.hasOutbound()) {
+      return {
+        success: true,
+        message:
+          chalk.yellow('  alerts started, but no webhooks are configured.\n') +
+          chalk.dim('  Set MAGIC_ALERTS_TG_BOT_TOKEN + MAGIC_ALERTS_TG_CHAT_ID,\n  and/or MAGIC_ALERTS_DISCORD_WEBHOOK in your .env.'),
+      };
+    }
+    return { success: true, message: chalk.green('  alerts started — webhooks configured. Will fire on WARNING / CRITICAL liq distance.') };
+  },
+};
+
+/** Helper used by other magic tools to journal trades. */
+export function journalMagicTrade(
+  context: ToolContext,
+  type: import('../security/magic-history.js').MagicTradeEntry['type'],
+  details: Partial<import('../security/magic-history.js').MagicTradeEntry>,
+): void {
+  const kp = context.walletManager.getKeypair();
+  const network = (context.config.network ?? 'mainnet-beta') as 'mainnet-beta' | 'devnet';
+  if (!kp || !details.txSignature) return;
+  recordMagicTrade({
+    ts: new Date().toISOString(),
+    type,
+    walletAddress: kp.publicKey.toBase58(),
+    network,
+    txSignature: details.txSignature,
+    market: details.market,
+    side: details.side,
+    collateralUsd: details.collateralUsd,
+    sizeUsd: details.sizeUsd,
+    leverage: details.leverage,
+    triggerPriceUsd: details.triggerPriceUsd,
+  });
+}
+
+export const magicTools: ToolDefinition[] = [
+  magicVault,
+  magicSettle,
+  magicInspect,
+  magicStatus,
+  magicDelegation,
+  magicPortfolio,
+  magicVerify,
+  magicPrice,
+  magicMarkets,
+  magicSetup,
+  magicDeposit,
+  magicWithdraw,
+  magicOpen,
+  magicClose,
+  magicAddCollateral,
+  magicRemoveCollateral,
+  magicReverse,
+  magicPartialClose,
+  magicCloseAll,
+  magicIncrease,
+  magicTriggerOrder,
+  magicSetTriggers,
+  magicPlaceLimit,
+  magicOrders,
+  magicCancel,
+  magicAccount,
+  magicCancelLimit,
+  magicCancelTrigger,
+  magicLiquidate,
+  magicHistory,
+  magicDashboard,
+  magicErHealth,
+  magicAlerts,
+  magicFaucet,
+];

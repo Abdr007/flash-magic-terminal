@@ -1,0 +1,509 @@
+/**
+ * Magic V2 market monitor TUI — verbatim port of bolt-terminal's
+ * `market-monitor.ts`. Same telemetry header, same table chrome, same
+ * keyboard handling, same diff-rendered redraw loop.
+ *
+ * Differences from v1, by user request:
+ *   - Markets sourced from v2 PoolConfig (not v1 POOL_MARKETS).
+ *   - Prices + 24h change come from PYTH ONLY (no CoinGecko, no Flash REST).
+ *   - OI comes from `sdk.accounts.fetchAllCustodies` (v2 ER state), one batch
+ *     RPC call per refresh.
+ */
+
+import type { Interface } from 'readline';
+import chalk from 'chalk';
+import { Connection, PublicKey } from '@solana/web3.js';
+import { formatUsd, formatPrice, formatPercent } from '../utils/format.js';
+import { c, pad } from './magic-theme.js';
+import { TermRenderer } from './term-renderer.js';
+import { MagicTradeClient } from '../client/magic-client.js';
+import { getPythService } from '../data/pyth-prices.js';
+import { getLogger } from '../utils/logger.js';
+
+interface MonitorDeps {
+  rl: Interface;
+  client: MagicTradeClient;
+}
+
+const REFRESH_MS = 5_000;
+const USD_POWER = 1_000_000;
+const PRICE_MOVE_PCT = 1.0;
+const OI_CHANGE_USD = 10_000;
+const RATIO_SHIFT_PCT = 5;
+
+interface MarketRow {
+  symbol: string;
+  price: number;
+  change: number;
+  totalOi: number;
+  longPct: number;
+  shortPct: number;
+  priceDirection: 'up' | 'down' | 'flat';
+  /** Trading session computed from asset class + current ET time (matches V2 UI). */
+  sessionState: 'regular' | 'pre' | 'post' | 'open' | 'break' | 'closed';
+  sessionLabel: string;
+}
+
+interface MarketEvent {
+  message: string;
+  color: 'green' | 'red' | 'yellow';
+  timestamp: number;
+}
+
+interface MarketSnapshot {
+  timestamp: number;
+  price: number;
+  totalOi: number;
+  longPct: number;
+}
+
+interface Telemetry {
+  /** ER slot fetch round-trip — pure RPC baseline. */
+  rpcLatencyMs: number;
+  /** Pyth Hermes price fetch — oracle freshness. */
+  oracleLatencyMs: number;
+  /** ER fetchAllMarkets — read of aggregate OI state. */
+  marketsLatencyMs: number;
+  slot: number;
+  renderTimeMs: number;
+}
+
+export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Promise<void> {
+  const { client } = deps;
+  const erConn = (client as unknown as { sdk: { erConnection: Connection } }).sdk.erConnection;
+  const pyth = getPythService();
+
+  // Symbol → custody (target) and pythTicker, derived once.
+  // Only include custodies that are actually TARGETED by some market — this
+  // drops stablecoin custodies like USDC which are collateral-only and have
+  // no perp market (otherwise they'd render as "$0.00 50/50" garbage).
+  type Spec = { symbol: string; pythTicker: string; targetCustody: PublicKey };
+  const targetCustodySet = new Set<string>(
+    client.poolConfig.markets.map((m) => m.targetCustody.toBase58()),
+  );
+  let specs: Spec[] = [];
+  for (const cu of client.poolConfig.custodies) {
+    if (!cu.pythTicker) continue;
+    if (!targetCustodySet.has(cu.custodyAccount.toBase58())) continue;
+    specs.push({ symbol: cu.symbol, pythTicker: cu.pythTicker, targetCustody: cu.custodyAccount });
+  }
+  if (filter) specs = specs.filter((s) => s.symbol === filter.toUpperCase());
+
+  const renderer = new TermRenderer();
+  let running = true;
+
+  // ─── STEP 1: isolate input before any rendering ──────────────
+  deps.rl.pause();
+  const wasRaw = process.stdin.isRaw;
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  process.stdin.resume();
+  await new Promise<void>((resolve) => {
+    const drain = () => { /* discard */ };
+    process.stdin.on('data', drain);
+    setTimeout(() => {
+      process.stdin.removeListener('data', drain);
+      resolve();
+    }, 50);
+  });
+
+  // ─── State for event detection + history ──────────────────────
+  const prevPrices = new Map<string, number>();
+  const prevOi = new Map<string, number>();
+  const prevLongPct = new Map<string, number>();
+  const HISTORY_DEPTH = 12;
+  const marketHistory = new Map<string, MarketSnapshot[]>();
+  const pushSnapshot = (sym: string, snap: MarketSnapshot) => {
+    let buf = marketHistory.get(sym);
+    if (!buf) {
+      buf = [];
+      marketHistory.set(sym, buf);
+    }
+    buf.push(snap);
+    if (buf.length > HISTORY_DEPTH) buf.splice(0, buf.length - HISTORY_DEPTH);
+  };
+  const velocityLabel = (sym: string): string => {
+    const buf = marketHistory.get(sym);
+    if (!buf || buf.length < 2) return `${REFRESH_MS / 1000}s`;
+    const elapsed = Math.round((buf[buf.length - 1].timestamp - buf[buf.length - 2].timestamp) / 1000);
+    return `${elapsed > 0 ? elapsed : REFRESH_MS / 1000}s`;
+  };
+
+  let recentEvents: MarketEvent[] = [];
+  const MAX_EVENTS = 6;
+
+  const telemetry: Telemetry = { rpcLatencyMs: -1, oracleLatencyMs: -1, marketsLatencyMs: -1, slot: -1, renderTimeMs: 0 };
+  let previousSlot = -1;
+  let slotFreezeCount = 0;
+
+  // ─── Data fetch — Pyth (prices + 24h) || ER (slot, OI) ────────
+  const fetchData = async (): Promise<MarketRow[]> => {
+    const now = Date.now();
+    const tickers = specs.map((s) => s.pythTicker);
+    // Real OI lives on each MARKET account's `collectivePosition.sizeUsd` —
+    // one market per (target, lock, side). The LIVE state is on ER (basket is
+    // delegated there); reading from `accounts` (L1) gives stale committed
+    // snapshots that are usually zero or way behind. We reach for `erAccounts`
+    // and fall back to L1 only if ER hasn't been initialised.
+    const sdkAny = (client as unknown as {
+      sdk: {
+        erAccounts: {
+          fetchAllMarkets?: (poolId: number) => Promise<Array<{
+            targetCustody: PublicKey;
+            side: string | Record<string, unknown>;
+            collectivePosition?: { sizeUsd?: { toString(): string } };
+          }>>;
+        } | null;
+        accounts: {
+          fetchAllMarkets: (poolId: number) => Promise<Array<{
+            targetCustody: PublicKey;
+            side: string | Record<string, unknown>;
+            collectivePosition?: { sizeUsd?: { toString(): string } };
+          }>>;
+        };
+      };
+    }).sdk;
+    // Bind `this` — these methods call `this.fetchPool` internally and
+    // unbinding silently throws inside `Promise.all`, swallowed by .catch.
+    // That was the cause of "all zeros" — ER did have data, we just never read it.
+    const marketFetcher = sdkAny.erAccounts?.fetchAllMarkets
+      ? sdkAny.erAccounts.fetchAllMarkets.bind(sdkAny.erAccounts)
+      : sdkAny.accounts.fetchAllMarkets.bind(sdkAny.accounts);
+
+    // Measure each call's latency independently — sharing a Promise.all
+    // timer would just give us max(slowest), which made RPC and Oracle look
+    // identical. Wrapping each promise lets the telemetry distinguish a slow
+    // ER read from a slow Pyth fetch.
+    const timed = <T>(p: Promise<T>): Promise<{ value: T; ms: number }> => {
+      const t0 = performance.now();
+      return p.then((value) => ({ value, ms: Math.round(performance.now() - t0) }));
+    };
+
+    const [oracleRes, marketsRes, rpcRes] = await Promise.all([
+      timed(pyth.getPrices(tickers).catch(() => new Map() as Map<string, ReturnType<typeof pyth.getPrices> extends Promise<Map<string, infer U>> ? U : never>)),
+      timed(marketFetcher(client.poolConfig.poolId).catch(() => [] as Array<unknown>)),
+      timed(erConn.getSlot('confirmed').catch(() => -1)),
+    ]);
+    const pricesByTicker = oracleRes.value;
+    const markets = marketsRes.value as Array<{
+      targetCustody: PublicKey;
+      side: string | Record<string, unknown>;
+      collectivePosition?: { sizeUsd?: { toString(): string } };
+    }>;
+    const slot = rpcRes.value;
+
+    telemetry.oracleLatencyMs = oracleRes.ms;
+    telemetry.marketsLatencyMs = marketsRes.ms;
+    telemetry.rpcLatencyMs = rpcRes.ms;
+    telemetry.slot = slot;
+
+    if (telemetry.slot > 0) {
+      if (telemetry.slot === previousSlot) slotFreezeCount++;
+      else slotFreezeCount = 0;
+      previousSlot = telemetry.slot;
+    }
+
+    // Aggregate OI per target custody, split by side.
+    const oiByCustody = new Map<string, { long: number; short: number }>();
+    for (const m of markets) {
+      const sizeRaw = m.collectivePosition?.sizeUsd ? Number(m.collectivePosition.sizeUsd.toString()) : 0;
+      if (!Number.isFinite(sizeRaw) || sizeRaw <= 0) continue;
+      const sideStr = (typeof m.side === 'string' ? m.side : Object.keys(m.side as object)[0] ?? '').toLowerCase();
+      const key = m.targetCustody.toBase58();
+      const cur = oiByCustody.get(key) ?? { long: 0, short: 0 };
+      const sizeUsd = sizeRaw / USD_POWER;
+      if (sideStr === 'short') cur.short += sizeUsd;
+      else cur.long += sizeUsd;
+      oiByCustody.set(key, cur);
+    }
+
+    const rows: MarketRow[] = [];
+    for (const s of specs) {
+      const tp = pricesByTicker.get(s.pythTicker);
+      if (!tp || !Number.isFinite(tp.price) || tp.price <= 0) continue;
+      const oi = oiByCustody.get(s.targetCustody.toBase58()) ?? { long: 0, short: 0 };
+      const totalOi = oi.long + oi.short;
+      const longPct = totalOi > 0 ? Math.round((oi.long / totalOi) * 100) : 50;
+      const shortPct = totalOi > 0 ? 100 - longPct : 50;
+
+      const prev = prevPrices.get(s.symbol);
+      let priceDirection: 'up' | 'down' | 'flat' = 'flat';
+      if (prev !== undefined) {
+        if (tp.price > prev) priceDirection = 'up';
+        else if (tp.price < prev) priceDirection = 'down';
+      }
+
+      const vLabel = velocityLabel(s.symbol);
+      if (prev !== undefined && prev > 0) {
+        const pct = ((tp.price - prev) / prev) * 100;
+        if (Math.abs(pct) >= PRICE_MOVE_PCT) {
+          const dir = pct > 0 ? '+' : '';
+          recentEvents.push({
+            message: `${s.symbol} price moved ${dir}${pct.toFixed(2)}% (${vLabel})`,
+            color: pct > 0 ? 'green' : 'red',
+            timestamp: now,
+          });
+        }
+      }
+      const prevOiVal = prevOi.get(s.symbol);
+      if (prevOiVal !== undefined && prevOiVal > 0) {
+        const oiDelta = totalOi - prevOiVal;
+        if (Math.abs(oiDelta) >= OI_CHANGE_USD) {
+          const dir = oiDelta > 0 ? '+' : '-';
+          recentEvents.push({
+            message: `${s.symbol} OI ${dir}${formatUsd(Math.abs(oiDelta))} (${vLabel})`,
+            color: oiDelta > 0 ? 'green' : 'yellow',
+            timestamp: now,
+          });
+        }
+      }
+      const prevLong = prevLongPct.get(s.symbol);
+      if (prevLong !== undefined) {
+        const shift = longPct - prevLong;
+        if (Math.abs(shift) >= RATIO_SHIFT_PCT) {
+          const desc = shift > 0 ? `longs +${shift}pp` : `shorts +${Math.abs(shift)}pp`;
+          recentEvents.push({
+            message: `${s.symbol} ratio shifted: ${desc} (${vLabel})`,
+            color: 'yellow',
+            timestamp: now,
+          });
+        }
+      }
+
+      prevPrices.set(s.symbol, tp.price);
+      prevOi.set(s.symbol, totalOi);
+      prevLongPct.set(s.symbol, longPct);
+      pushSnapshot(s.symbol, { timestamp: now, price: tp.price, totalOi, longPct });
+
+      // Trading session — same logic V2 UI uses (asset class + ET time).
+      const session = pyth.marketSession(s.pythTicker);
+
+      rows.push({
+        symbol: s.symbol,
+        price: tp.price,
+        change: tp.priceChange24h,
+        totalOi,
+        longPct,
+        shortPct,
+        priceDirection,
+        sessionState: session.state,
+        sessionLabel: session.label,
+      });
+    }
+
+    // Evict stale events (>60s) and cap size
+    const eventNow = Date.now();
+    recentEvents = recentEvents.filter((e) => eventNow - e.timestamp < 60_000);
+    if (recentEvents.length > MAX_EVENTS) recentEvents = recentEvents.slice(-MAX_EVENTS);
+
+    rows.sort((a, b) => b.totalOi - a.totalOi);
+    return rows;
+  };
+
+  // ─── Frame builder — same chrome as v1 ────────────────────────
+  const buildFrame = (rows: MarketRow[]): string[] => {
+    const termHeight = process.stdout.rows || 24;
+    const now = new Date().toLocaleTimeString();
+
+    const rpcMs = telemetry.rpcLatencyMs;
+    const rpcStr =
+      rpcMs < 0 ? c.faint('RPC N/A')
+        : rpcMs < 150 ? chalk.green(`RPC ${rpcMs}ms`)
+        : rpcMs < 400 ? chalk.yellow(`RPC ${rpcMs}ms`)
+        : chalk.red(`RPC ${rpcMs}ms`);
+
+    const oMs = telemetry.oracleLatencyMs;
+    const oracleStr =
+      oMs < 0 ? c.faint('Oracle N/A')
+        : oMs <= 1500 ? chalk.green(`Oracle ${oMs}ms`)
+        : oMs <= 4000 ? chalk.yellow(`Oracle ${oMs}ms ⚠`)
+        : chalk.red(`Oracle ${oMs}ms ⚠`);
+
+    const slotStr =
+      telemetry.slot < 0 ? c.faint('Slot N/A')
+        : slotFreezeCount >= 2 ? chalk.red(`Slot ${telemetry.slot} ⚠`)
+        : chalk.green(`Slot ${telemetry.slot}`);
+
+    // Replaced the cosmetic "Lag 0" with actual ER markets-fetch latency.
+    // ER is single-leader so slot-lag has no meaning here; market read time
+    // is the more useful number — it's the bottleneck for OI freshness.
+    const mMs = telemetry.marketsLatencyMs;
+    const mktsStr =
+      mMs < 0 ? c.faint('Mkts N/A')
+        : mMs <= 400 ? chalk.green(`Mkts ${mMs}ms`)
+        : mMs <= 1500 ? chalk.yellow(`Mkts ${mMs}ms`)
+        : chalk.red(`Mkts ${mMs}ms ⚠`);
+
+    const renderStr = c.faint(`Render ${telemetry.renderTimeMs}ms`);
+    const sourceStr = c.faint('Pyth · ER');
+
+    const telemetryLine =
+      `  ${rpcStr}  ${c.faint('|')}  ${oracleStr}  ${c.faint('|')}  ${mktsStr}  ` +
+      `${c.faint('|')}  ${slotStr}  ${c.faint('|')}  ${renderStr}  ${c.faint('|')}  ${sourceStr}`;
+
+    const CHROME_LINES = 8;
+    const maxMarketRows = Math.max(5, termHeight - CHROME_LINES);
+    const visibleRows = rows.slice(0, maxMarketRows);
+    const truncated = rows.length > maxMarketRows;
+
+    // Visible column widths (vlen-aware). Header pads on raw strings then we
+    // wrap with chalk; data rows use `pad()` which strips ANSI before measuring.
+    const ASSET_W = 14;
+    const hdr = [
+      c.muted(pad('  Asset', ASSET_W)),
+      c.muted('Price'.padStart(14)),
+      c.muted('24h Change'.padStart(12)),
+      c.muted('Open Interest'.padStart(16)),
+      c.muted('Long / Short'.padStart(14)),
+    ].join('');
+
+    const lines: string[] = [
+      `  ${c.teal.bold('FLASH MAGIC')} ${c.faint('—')} ${c.teal.bold('MARKET MONITOR')}` +
+      `   ${c.faint('·')}  ${c.muted(`${rows.length} markets`)}`,
+      telemetryLine,
+      c.faint(`  ${now}  |  Press ${chalk.bold('q')} to exit`),
+      `  ${c.faint('─'.repeat(72))}`,
+      hdr,
+      `  ${c.faint('─'.repeat(72))}`,
+    ];
+
+    for (const r of visibleRows) {
+      // Session-aware dot — colored by current trading session (matches V2 UI
+      // semantics: regular = ●, pre/post = ◐/◑, closed = ○, break = ◐ muted).
+      // All markets remain tradable 24/7 via Flash's internal oracle; the dot
+      // is just a freshness/session indicator.
+      const dot =
+        r.sessionState === 'regular' || r.sessionState === 'open' ? c.long('●')
+          : r.sessionState === 'pre' ? c.cyan('◐')
+          : r.sessionState === 'post' ? c.cyan('◑')
+          : r.sessionState === 'break' ? c.warn('◐')
+          : r.sessionState === 'closed' ? c.faint('○')
+          : c.muted('●');
+      const sym = pad(`  ${dot} ${chalk.bold(r.symbol)}`, ASSET_W);
+      const priceStr = formatPrice(r.price).padStart(14);
+      const coloredPrice =
+        r.priceDirection === 'up' ? chalk.green(priceStr)
+          : r.priceDirection === 'down' ? chalk.red(priceStr)
+          : priceStr;
+      const changeRaw = !Number.isFinite(r.change)
+        ? 'N/A'.padStart(12)
+        : r.change === 0
+          ? '+0.00%'.padStart(12)
+          : formatPercent(r.change).padStart(12);
+      const change = !Number.isFinite(r.change) ? c.faint(changeRaw)
+        : r.change > 0 ? c.long(changeRaw)
+        : r.change < 0 ? c.short(changeRaw)
+        : c.faint(changeRaw);
+      const oiStr = formatUsd(r.totalOi).padStart(16);
+      const ratio = `${r.longPct} / ${r.shortPct}`.padStart(14);
+      const ratioColored =
+        r.longPct > 60 ? c.long(ratio)
+          : r.shortPct > 60 ? c.short(ratio)
+          : c.faint(ratio);
+      lines.push(`${sym}${coloredPrice}${change}${oiStr}${ratioColored}`);
+    }
+
+    if (visibleRows.length === 0) lines.push(c.faint('  No active markets found.'));
+    if (truncated) lines.push(c.faint(`  ... +${rows.length - maxMarketRows} more (resize terminal to see all)`));
+
+    // Session legend — pure indicator. Flash trades all markets 24/7.
+    const closedCount = rows.filter((r) => r.sessionState === 'closed').length;
+    const preCount = rows.filter((r) => r.sessionState === 'pre').length;
+    const postCount = rows.filter((r) => r.sessionState === 'post').length;
+    const legendParts = [
+      `${c.long('●')} ${c.faint('Regular')}`,
+      preCount > 0 ? `${c.cyan('◐')} ${c.faint(`Pre (${preCount})`)}` : '',
+      postCount > 0 ? `${c.cyan('◑')} ${c.faint(`Post (${postCount})`)}` : '',
+      closedCount > 0 ? `${c.faint('○')} ${c.faint(`Closed (${closedCount})`)}` : '',
+    ].filter(Boolean).join('   ');
+    lines.push(`  ${c.faint('─'.repeat(72))}`);
+    lines.push(`  ${legendParts}   ${c.faint('·')}   ${c.faint('Pyth + ER · all tradable 24/7')}`);
+
+    return lines;
+  };
+
+  // ─── STEP 2: enter alt-screen + loading frame ─────────────────
+  renderer.enterAltScreen();
+  renderer.clear();
+  renderer.render(['', `  ${c.teal.bold('FLASH MAGIC — MARKET MONITOR')}`, '', c.faint('  Loading market data via Pyth…'), '']);
+
+  // ─── STEP 3: first dataset (block) ────────────────────────────
+  let initialRows: MarketRow[];
+  try {
+    initialRows = await fetchData();
+  } catch (err) {
+    renderer.leaveAltScreen();
+    getLogger().warn('v2-monitor', `initial fetch failed: ${(err as Error).message}`);
+    process.stdout.write(chalk.red(`  Failed to fetch market data: ${(err as Error).message}\n`));
+    if (process.stdin.isTTY) process.stdin.setRawMode(wasRaw ?? false);
+    deps.rl.resume();
+    return;
+  }
+
+  const renderStart0 = performance.now();
+  renderer.render(buildFrame(initialRows));
+  telemetry.renderTimeMs = Math.round(performance.now() - renderStart0);
+
+  // ─── STEP 4: refresh loop ─────────────────────────────────────
+  let refreshInProgress = false;
+  const interval = setInterval(async () => {
+    if (!running || refreshInProgress) return;
+    refreshInProgress = true;
+    try {
+      const rows = await Promise.race([
+        fetchData(),
+        new Promise<MarketRow[]>((_, reject) => setTimeout(() => reject(new Error('refresh timeout')), 8_000)),
+      ]);
+      if (!running) return;
+      const renderStart = performance.now();
+      const frame = buildFrame(rows);
+      if (renderer.hasChanged(frame)) renderer.render(frame);
+      telemetry.renderTimeMs = Math.round(performance.now() - renderStart);
+    } catch {
+      /* skip; keep last good frame */
+    } finally {
+      refreshInProgress = false;
+    }
+  }, REFRESH_MS);
+
+  // ─── STEP 5: exit on 'q' / Ctrl-C ─────────────────────────────
+  await new Promise<void>((resolve) => {
+    let exited = false;
+    const cleanup = () => {
+      if (exited) return;
+      exited = true;
+      process.stdin.removeListener('data', onKey);
+      process.stdin.removeListener('error', onStdinError);
+      process.stdin.removeListener('end', onStdinEnd);
+      running = false;
+      clearInterval(interval);
+      renderer.leaveAltScreen();
+      renderer.reset();
+      process.stdin.pause();
+      if (process.stdin.isTTY) process.stdin.setRawMode(wasRaw ?? false);
+      const drainHandler = () => { /* discard */ };
+      process.stdin.resume();
+      process.stdin.on('data', drainHandler);
+      setTimeout(() => {
+        process.stdin.removeListener('data', drainHandler);
+        process.stdin.pause();
+        deps.rl.resume();
+        if (deps.rl.terminal) {
+          (deps.rl as unknown as { line: string }).line = '';
+          (deps.rl as unknown as { cursor: number }).cursor = 0;
+          deps.rl.prompt();
+        }
+        resolve();
+      }, 100);
+    };
+    const onKey = (buf: Buffer) => {
+      const key = buf.toString();
+      if (key !== 'q' && key !== 'Q' && key !== '\x03') return;
+      cleanup();
+    };
+    const onStdinError = () => cleanup();
+    const onStdinEnd = () => cleanup();
+    process.stdin.on('data', onKey);
+    process.stdin.on('error', onStdinError);
+    process.stdin.on('end', onStdinEnd);
+  });
+}

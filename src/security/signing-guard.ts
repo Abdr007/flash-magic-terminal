@@ -1,0 +1,256 @@
+/**
+ * Signing Guard — central transaction-signing security module.
+ *
+ * Enforces:
+ * - Configurable max trade limits (collateral, position size, leverage)
+ * - Signing rate limits (per-minute cap + min-delay between trades)
+ * - Audit log on disk (never logs private keys, raw txs, or signatures)
+ *
+ * Every trade path MUST pass through `checkTradeLimits` + `checkRateLimit`
+ * before signing, and `logAudit` after the result is known.
+ */
+
+import { appendFileSync, mkdirSync, existsSync, writeFileSync, statSync, renameSync } from 'fs';
+import { join, dirname } from 'path';
+import { homedir } from 'os';
+
+export interface SigningGuardConfig {
+  /** Maximum collateral per single trade (USD). 0 = unlimited. */
+  maxCollateralPerTrade: number;
+  /** Maximum position size per single trade (USD). 0 = unlimited. */
+  maxPositionSize: number;
+  /** Maximum leverage allowed. 0 = use market defaults only. */
+  maxLeverage: number;
+  /** Maximum number of signing operations per minute. 0 = unlimited. */
+  maxTradesPerMinute: number;
+  /** Minimum delay between consecutive signings (ms). 0 = no delay. */
+  minDelayBetweenTradesMs: number;
+  /** Path to signing audit log file. */
+  auditLogPath: string;
+}
+
+export const DEFAULT_SIGNING_GUARD_CONFIG: SigningGuardConfig = {
+  maxCollateralPerTrade: 0,
+  maxPositionSize: 0,
+  maxLeverage: 0,
+  maxTradesPerMinute: 10,
+  minDelayBetweenTradesMs: 1000,
+  auditLogPath: join(homedir(), '.magic', 'signing-audit.log'),
+};
+
+export interface TradeLimitCheck {
+  allowed: boolean;
+  reason?: string;
+}
+
+export interface SigningAuditEntry {
+  timestamp: string;
+  type:
+    | 'open'
+    | 'close'
+    | 'partial_close'
+    | 'increase'
+    | 'add_collateral'
+    | 'remove_collateral'
+    | 'reverse'
+    | 'limit_order'
+    | 'cancel_order'
+    | 'liquidate'
+    | 'deposit'
+    | 'withdraw'
+    | 'settle';
+  market?: string;
+  side?: string;
+  collateral?: number;
+  leverage?: number;
+  sizeUsd?: number;
+  walletAddress: string;
+  result: 'confirmed' | 'rejected' | 'failed' | 'rate_limited';
+  reason?: string;
+  txSignature?: string;
+  latencyMs?: number;
+}
+
+const MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024;
+const MAX_SIGNING_HISTORY = 100;
+
+export class SigningGuard {
+  private config: SigningGuardConfig;
+  private signingTimestamps: number[] = [];
+  private lastSigningTime = 0;
+
+  constructor(config?: Partial<SigningGuardConfig>) {
+    this.config = { ...DEFAULT_SIGNING_GUARD_CONFIG, ...config };
+    this.initAuditLog();
+  }
+
+  /** Returns `{ allowed: true }` if the trade fits within configured limits. */
+  checkTradeLimits(params: { collateral: number; leverage: number; sizeUsd: number; market: string }): TradeLimitCheck {
+    const { collateral, leverage, sizeUsd } = params;
+
+    if (this.config.maxCollateralPerTrade > 0 && collateral > this.config.maxCollateralPerTrade) {
+      return {
+        allowed: false,
+        reason:
+          `Collateral $${collateral.toFixed(2)} exceeds maximum $${this.config.maxCollateralPerTrade.toFixed(2)}. ` +
+          `Adjust MAX_COLLATERAL_PER_TRADE in .env to change.`,
+      };
+    }
+
+    if (this.config.maxPositionSize > 0 && sizeUsd > this.config.maxPositionSize) {
+      return {
+        allowed: false,
+        reason:
+          `Position size $${sizeUsd.toFixed(2)} exceeds maximum $${this.config.maxPositionSize.toFixed(2)}. ` +
+          `Adjust MAX_POSITION_SIZE in .env to change.`,
+      };
+    }
+
+    if (this.config.maxLeverage > 0 && leverage > this.config.maxLeverage) {
+      return {
+        allowed: false,
+        reason:
+          `Leverage ${leverage}x exceeds maximum ${this.config.maxLeverage}x. ` +
+          `Adjust MAX_LEVERAGE in .env to change.`,
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  /**
+   * Reserve a slot in the rate-limit window atomically. Closes the TOCTOU gap
+   * during the long ER confirmation window so concurrent trades can't bypass.
+   */
+  checkRateLimit(): TradeLimitCheck {
+    const now = Date.now();
+
+    if (this.config.minDelayBetweenTradesMs > 0 && this.lastSigningTime > 0) {
+      const elapsed = now - this.lastSigningTime;
+      if (elapsed < this.config.minDelayBetweenTradesMs) {
+        const wait = ((this.config.minDelayBetweenTradesMs - elapsed) / 1000).toFixed(1);
+        return {
+          allowed: false,
+          reason:
+            `Rate limited: minimum ${(this.config.minDelayBetweenTradesMs / 1000).toFixed(1)}s between trades. ` +
+            `Wait ${wait}s.`,
+        };
+      }
+    }
+
+    if (this.config.maxTradesPerMinute > 0) {
+      const oneMinuteAgo = now - 60_000;
+      this.signingTimestamps = this.signingTimestamps.filter((t) => t > oneMinuteAgo);
+      if (this.signingTimestamps.length >= this.config.maxTradesPerMinute) {
+        return {
+          allowed: false,
+          reason: `Rate limited: max ${this.config.maxTradesPerMinute} trades/minute reached.`,
+        };
+      }
+    }
+
+    this.lastSigningTime = now;
+    this.signingTimestamps.push(now);
+    if (this.signingTimestamps.length > MAX_SIGNING_HISTORY) {
+      this.signingTimestamps = this.signingTimestamps.slice(-MAX_SIGNING_HISTORY);
+    }
+    return { allowed: true };
+  }
+
+  /**
+   * Sleep until `checkRateLimit()` would pass. Used by composite operations
+   * (e.g. `reverse` = close + open) that legitimately submit multiple trades
+   * back-to-back and shouldn't fail just because the user kicked it off
+   * within the inter-trade cooldown window.
+   *
+   * Caps the wait at the configured `minDelayBetweenTradesMs` so this can
+   * never block longer than a normal cooldown.
+   */
+  async waitForRateLimit(): Promise<void> {
+    if (this.config.minDelayBetweenTradesMs <= 0) return;
+    if (this.lastSigningTime === 0) return;
+    const elapsed = Date.now() - this.lastSigningTime;
+    const waitMs = this.config.minDelayBetweenTradesMs - elapsed;
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(waitMs, this.config.minDelayBetweenTradesMs)));
+    }
+  }
+
+  recordSigning(): void {
+    const now = Date.now();
+    this.lastSigningTime = now;
+    const twoMinutesAgo = now - 120_000;
+    this.signingTimestamps = this.signingTimestamps.filter((t) => t > twoMinutesAgo);
+    if (this.signingTimestamps.length > MAX_SIGNING_HISTORY) {
+      this.signingTimestamps = this.signingTimestamps.slice(-MAX_SIGNING_HISTORY);
+    }
+  }
+
+  /**
+   * Append an audit-log line. Never logs key material, sigs, or raw txs.
+   * The fs append is dispatched off the hot path via `setImmediate` so the
+   * trade RPC isn't waiting on disk before returning the user their card.
+   */
+  logAudit(entry: SigningAuditEntry): void {
+    const line = JSON.stringify(entry) + '\n';
+    setImmediate(() => {
+      try {
+        if (existsSync(this.config.auditLogPath)) {
+          const size = statSync(this.config.auditLogPath).size;
+          if (size > MAX_AUDIT_LOG_BYTES) {
+            for (let i = 9; i >= 1; i--) {
+              const from = i === 1 ? this.config.auditLogPath + '.old' : this.config.auditLogPath + `.old.${i}`;
+              const to = this.config.auditLogPath + `.old.${i + 1}`;
+              try { renameSync(from, to); } catch { /* ignore */ }
+            }
+            renameSync(this.config.auditLogPath, this.config.auditLogPath + '.old');
+            writeFileSync(this.config.auditLogPath, '', { mode: 0o600 });
+          }
+        }
+        appendFileSync(this.config.auditLogPath, line);
+      } catch {
+        /* best-effort */
+      }
+    });
+  }
+
+  private initAuditLog(): void {
+    try {
+      const dir = dirname(this.config.auditLogPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!existsSync(this.config.auditLogPath)) writeFileSync(this.config.auditLogPath, '', { mode: 0o600 });
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  get limits(): {
+    maxCollateralPerTrade: number;
+    maxPositionSize: number;
+    maxLeverage: number;
+    maxTradesPerMinute: number;
+  } {
+    return {
+      maxCollateralPerTrade: this.config.maxCollateralPerTrade,
+      maxPositionSize: this.config.maxPositionSize,
+      maxLeverage: this.config.maxLeverage,
+      maxTradesPerMinute: this.config.maxTradesPerMinute,
+    };
+  }
+}
+
+let _guard: SigningGuard | null = null;
+
+export function initSigningGuard(config?: Partial<SigningGuardConfig>): SigningGuard {
+  if (_guard) {
+    if (config) _guard = new SigningGuard(config);
+    return _guard;
+  }
+  _guard = new SigningGuard(config);
+  return _guard;
+}
+
+export function getSigningGuard(): SigningGuard {
+  if (!_guard) _guard = new SigningGuard();
+  return _guard;
+}

@@ -1,0 +1,688 @@
+/**
+ * Flash Magic Terminal — natural-language command interpreter.
+ *
+ * Ported from bolt-terminal's v1 interpreter (`src/ai/interpreter.ts`).
+ * Same regex grammar, same tolerance, same flexibility — adapted to emit
+ * v2 `{alias, params}` shapes instead of v1 `ParsedIntent` enums.
+ *
+ * Pipeline:
+ *   1. Sanitise control chars + collapse whitespace
+ *   2. Expand short command aliases (o → open, c → close, m → monitor, …)
+ *   3. Normalise number-words (ten → 10, twenty-five → 25, two thousand → 2000)
+ *   4. Normalise asset aliases (solana → sol, crude oil → crudeoil)
+ *   5. Lowercase
+ *   6. Fixed regex parsers in priority order (limit beats open, …)
+ *   7. flexParseOpen — order-agnostic side/market/leverage/collateral extractor
+ *   8. Fuzzy correction fallback (Levenshtein ≤ 1) for typos
+ *
+ * Returning `null` means "no match; try elsewhere or fail with unknown command."
+ */
+
+import type { MagicConfig } from '../types/index.js';
+
+export interface ParsedCommand {
+  alias: string;
+  params: Record<string, unknown>;
+}
+
+// ─── Asset alias registry ─────────────────────────────────────────────────────
+// Loaded from PoolConfig at runtime. Mirrors v1's market-resolver.
+
+let _symbolSet: Set<string> | null = null;
+let _aliasMap: Map<string, string> | null = null;
+
+export function configureSymbols(symbols: Iterable<string>, aliases: Iterable<[string, string]>): void {
+  _symbolSet = new Set([...symbols].map((s) => s.toUpperCase()));
+  _aliasMap = new Map([...aliases].map(([a, s]) => [a.toLowerCase(), s.toUpperCase()]));
+}
+
+function isKnownMarket(sym: string): boolean {
+  return !!_symbolSet && _symbolSet.has(sym.toUpperCase());
+}
+function knownMarkets(): string[] {
+  return _symbolSet ? [..._symbolSet] : [];
+}
+
+/** "solana" → "SOL", "crude oil" → "CRUDEOIL", "btc" → "BTC". */
+export function resolveMarket(input: string): string {
+  if (!input) return '';
+  const trimmed = input.trim();
+  const upper = trimmed.toUpperCase();
+  const collapsed = upper.replace(/\s+/g, '');
+  if (isKnownMarket(upper)) return upper;
+  if (isKnownMarket(collapsed)) return collapsed;
+  // Strip "-perp" / "perpetual" suffixes.
+  const stripped = trimmed.toLowerCase().replace(/[-\s]?perp(?:etual)?$/i, '').trim();
+  if (stripped && stripped !== trimmed.toLowerCase()) {
+    const r = resolveMarket(stripped);
+    if (r && isKnownMarket(r)) return r;
+  }
+  // Alias lookup (lowercase, then space-collapsed).
+  if (_aliasMap) {
+    const aliased = _aliasMap.get(trimmed.toLowerCase()) ?? _aliasMap.get(trimmed.toLowerCase().replace(/\s+/g, ''));
+    if (aliased && isKnownMarket(aliased)) return aliased;
+  }
+  return collapsed;
+}
+
+function normalizeAssetText(text: string): string {
+  if (!_aliasMap) return text;
+  let out = text;
+  // Multi-word first (longest match), then single-word.
+  const multiWord = [..._aliasMap.entries()].filter(([a]) => a.includes(' ')).sort((a, b) => b[0].length - a[0].length);
+  for (const [alias, sym] of multiWord) {
+    out = out.replace(new RegExp(escapeRe(alias), 'gi'), sym.toLowerCase());
+  }
+  for (const [alias, sym] of _aliasMap.entries()) {
+    if (alias.includes(' ')) continue;
+    out = out.replace(new RegExp(`\\b${escapeRe(alias)}\\b`, 'gi'), sym.toLowerCase());
+  }
+  return out;
+}
+function escapeRe(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+// ─── Number word normalisation ────────────────────────────────────────────────
+
+const NUMBER_WORDS: Record<string, number> = {
+  zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13,
+  fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18,
+  nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
+  seventy: 70, eighty: 80, ninety: 90, hundred: 100, thousand: 1000,
+};
+
+function normalizeNumberWords(text: string): string {
+  let out = text;
+  out = out.replace(
+    /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b/gi,
+    (_m, t: string, o: string) => String((NUMBER_WORDS[t.toLowerCase()] ?? 0) + (NUMBER_WORDS[o.toLowerCase()] ?? 0)),
+  );
+  out = out.replace(
+    /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+hundred\b/gi,
+    (_m, n: string) => {
+      const v = NUMBER_WORDS[n.toLowerCase()] ?? parseInt(n, 10);
+      return Number.isFinite(v) ? String(v * 100) : n;
+    },
+  );
+  out = out.replace(
+    /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+thousand\b/gi,
+    (_m, n: string) => {
+      const v = NUMBER_WORDS[n.toLowerCase()] ?? parseInt(n, 10);
+      return Number.isFinite(v) ? String(v * 1000) : n;
+    },
+  );
+  for (const [word, num] of Object.entries(NUMBER_WORDS)) {
+    if (num >= 100) continue;
+    out = out.replace(new RegExp(`\\b${word}\\b`, 'gi'), String(num));
+  }
+  return out;
+}
+
+// ─── Command aliases (single-letter shortcuts at the start of input) ─────────
+
+const COMMAND_ALIASES: Record<string, string> = {
+  p: 'portfolio',
+  pos: 'portfolio',
+  m: 'monitor',
+  w: 'wallet',
+  d: 'dashboard',
+  b: 'portfolio',
+  bal: 'portfolio',
+  buy: 'open',
+  sell: 'close',
+  flip: 'reverse',
+};
+function expandCommandAlias(input: string): string {
+  const sp = input.indexOf(' ');
+  const head = sp === -1 ? input : input.slice(0, sp);
+  const rest = sp === -1 ? '' : input.slice(sp);
+  const expanded = COMMAND_ALIASES[head.toLowerCase()];
+  return expanded ? expanded + rest : input;
+}
+
+// ─── Side helpers ─────────────────────────────────────────────────────────────
+
+function parseSide(raw: string): 'long' | 'short' | null {
+  const v = raw.toLowerCase();
+  if (v === 'long' || v === 'buy') return 'long';
+  if (v === 'short' || v === 'sell') return 'short';
+  return null;
+}
+
+// ─── Levenshtein for fuzzy correction ────────────────────────────────────────
+
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  if (Math.abs(a.length - b.length) > 3) return 4;
+  const m: number[][] = [];
+  for (let i = 0; i <= a.length; i++) m[i] = [i];
+  for (let j = 0; j <= b.length; j++) m[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      m[i][j] = Math.min(m[i - 1][j] + 1, m[i][j - 1] + 1, m[i - 1][j - 1] + cost);
+    }
+  }
+  return m[a.length][b.length];
+}
+
+function fuzzySide(tok: string): string | null {
+  if (tok === 'long' || tok === 'short') return tok;
+  for (const s of ['long', 'short']) if (editDistance(tok, s) <= 1) return s;
+  return null;
+}
+
+function fuzzyMarket(tok: string): string | null {
+  const direct = resolveMarket(tok);
+  if (isKnownMarket(direct)) return direct;
+  for (const m of knownMarkets()) {
+    const max = m.length <= 3 ? 1 : 2;
+    if (editDistance(tok, m.toLowerCase()) <= max) return m;
+  }
+  if (_aliasMap) {
+    for (const [alias, sym] of _aliasMap.entries()) {
+      if (editDistance(tok, alias) <= 1) return sym;
+    }
+  }
+  return null;
+}
+
+function fuzzyCorrect(input: string): string {
+  return input.split(/\s+/).map((t) => {
+    const s = fuzzySide(t); if (s && t !== s) return s;
+    if (/^[a-z]+$/.test(t) && t.length >= 3) {
+      const m = fuzzyMarket(t); if (m) return m.toLowerCase();
+    }
+    return t;
+  }).join(' ');
+}
+
+// ─── TP/SL suffix extractor ──────────────────────────────────────────────────
+
+function extractTpSl(text: string): { tp?: number; sl?: number; rest: string } {
+  let rest = text;
+  let tp: number | undefined;
+  let sl: number | undefined;
+  rest = rest.replace(/\b(?:take[\s-]?profit|tp)\s+(?:to\s+|at\s+|@\s*)?\$?(\d+(?:\.\d+)?)/gi,
+    (_m, n: string) => { tp = parseFloat(n); return ' '; });
+  rest = rest.replace(/\b(?:stop[\s-]?loss|sl)\s+(?:to\s+|at\s+|@\s*)?\$?(\d+(?:\.\d+)?)/gi,
+    (_m, n: string) => { sl = parseFloat(n); return ' '; });
+  rest = rest.replace(/\s+/g, ' ').trim();
+  return { tp, sl, rest };
+}
+
+// ─── Limit order parser ──────────────────────────────────────────────────────
+
+function parseLimitOrder(input: string): ParsedCommand | null {
+  if (!/^limit\b/.test(input)) return null;
+  let body = input.replace(/^limit\s+(?:order\s+)?/, '');
+
+  // TP/SL extraction first (so they don't trip up the price extractor).
+  const { tp, sl, rest } = extractTpSl(body);
+  body = rest;
+
+  // Price: "@ $82" / "at 82" — required, anchored to end.
+  const priceM = body.match(/(?:@|at)\s+\$?(\d+(?:\.\d+)?)\s*$/);
+  if (!priceM) return null;
+  const limitPrice = parseFloat(priceM[1]);
+  body = body.slice(0, priceM.index).trim();
+
+  // Side
+  const sideM = body.match(/\b(long|short|buy|sell)\b/);
+  if (!sideM) return null;
+  const side = parseSide(sideM[1]);
+  if (!side) return null;
+  body = body.replace(/\b(long|short|buy|sell)\b/, ' ').replace(/\s+/g, ' ').trim();
+
+  // Leverage
+  const levM = body.match(/\b(\d+(?:\.\d+)?)\s*x\b/i);
+  if (!levM) return null;
+  const leverage = parseFloat(levM[1]);
+  body = body.replace(/\b\d+(?:\.\d+)?\s*x\b/i, ' ').replace(/\s+/g, ' ').trim();
+
+  // Collateral: "$100" / "100" / "for 100 dollars"
+  const colM = body.match(/(?:(?:for|with)\s+)?\$?(\d+(?:\.\d+)?)\s*(?:dollars?|usd|usdc)?/);
+  if (!colM) return null;
+  const collateral = parseFloat(colM[1]);
+  body = body.replace(colM[0], ' ').replace(/\s+/g, ' ').trim();
+
+  // Market = whatever's left
+  const marketRaw = body.replace(/\b(for|with|on|a|an|the|order|position)\b/g, '').replace(/\s+/g, ' ').trim();
+  if (!marketRaw || marketRaw.length > 20) return null;
+  const market = resolveMarket(marketRaw);
+  if (!isKnownMarket(market)) return null;
+
+  if (!Number.isFinite(limitPrice) || limitPrice <= 0) return null;
+  if (!Number.isFinite(collateral) || collateral <= 0) return null;
+  if (!Number.isFinite(leverage) || leverage < 1) return null;
+
+  return {
+    alias: 'place-limit',
+    params: {
+      market, side, limitPrice, collateral, leverage,
+      ...(tp !== undefined ? { tp } : {}),
+      ...(sl !== undefined ? { sl } : {}),
+    },
+  };
+}
+
+// ─── Flexible open parser ────────────────────────────────────────────────────
+
+function flexParseOpen(input: string): ParsedCommand | null {
+  // TP/SL split first
+  const { tp, sl, rest: mainPart } = extractTpSl(input);
+  let body = mainPart;
+
+  // Strip greeting / verb prefixes (iteratively for chains).
+  for (let i = 0; i < 3; i++) {
+    const before = body;
+    body = body.replace(/^(?:yo|hey|please|pls|ok|okay|i\s+want\s+to|let\s+me|let\s+us|can\s+you|go|just|i\s+wanna)\s+/, '');
+    body = body.replace(/^(?:open|buy|enter|go\s+long|go\s+short)\s+(?:a\s+)?/, '');
+    body = body.replace(/^(?:a|an|the)\s+/, '');
+    if (body === before) break;
+  }
+  body = body.replace(/@\$?(\d)/g, '$$$1');
+  body = body.replace(/\b(?:with|for|on|at|to|in|of|using|and|the|a|an|my|position|collateral|dollars?|bucks?|usd|usdc)\b/g, ' ');
+  body = body.replace(/\bleverage\s+(\d+(?:\.\d+)?)\b/g, '$1x');
+  body = body.replace(/\s+/g, ' ').trim();
+
+  // Side
+  let side: 'long' | 'short' | null = null;
+  const sideM = body.match(/\b(long|short|buy|sell)\b/);
+  if (sideM) {
+    side = parseSide(sideM[1]);
+    body = body.replace(/\b(long|short|buy|sell)\b/, ' ').replace(/\s+/g, ' ').trim();
+  }
+  if (!side) {
+    if (input.startsWith('long') || input.startsWith('buy')) side = 'long';
+    else if (input.startsWith('short') || input.startsWith('sell')) side = 'short';
+    else if (input.startsWith('open') || input.startsWith('enter')) side = 'long';
+  }
+  if (!side) return null;
+
+  // Leverage
+  let leverage: number | null = null;
+  const levM = body.match(/\b(\d+(?:\.\d+)?)\s*x\b/i);
+  if (levM) {
+    leverage = parseFloat(levM[1]);
+    body = body.replace(/\b\d+(?:\.\d+)?\s*x\b/i, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  // Collateral — "$10" first, else find numbers
+  let collateral: number | null = null;
+  const dollarM = body.match(/\$(\d+(?:\.\d+)?)/);
+  if (dollarM) {
+    collateral = parseFloat(dollarM[1]);
+    body = body.replace(/\$\d+(?:\.\d+)?/, ' ').replace(/\s+/g, ' ').trim();
+  } else {
+    const nums = [...body.matchAll(/\b(\d+(?:\.\d+)?)\b/g)].map((m) => parseFloat(m[1]));
+    if (nums.length === 1) {
+      collateral = nums[0];
+      body = body.replace(/\b\d+(?:\.\d+)?\b/, ' ').replace(/\s+/g, ' ').trim();
+    } else if (nums.length >= 2 && !leverage) {
+      const sorted = [...nums].sort((a, b) => a - b);
+      leverage = sorted[0];
+      collateral = sorted[1];
+      body = body.replace(/\b\d+(?:\.\d+)?\b/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  // Market = remainder
+  body = body.replace(/\b(?:the|a|an|my|with|for|on)\b/g, '').replace(/\s+/g, ' ').trim();
+  if (!body) return null;
+  let market = resolveMarket(body);
+  if (!isKnownMarket(market)) {
+    const fz = fuzzyMarket(body);
+    if (fz) market = fz;
+    else return null;
+  }
+
+  if (!collateral || !Number.isFinite(collateral) || collateral <= 0) return null;
+  if (!leverage) leverage = 2; // default 2x
+  if (!Number.isFinite(leverage) || leverage < 1) return null;
+
+  return {
+    alias: 'open',
+    params: {
+      market, side, collateral, leverage,
+      ...(tp !== undefined ? { tp } : {}),
+      ...(sl !== undefined ? { sl } : {}),
+    },
+  };
+}
+
+// ─── Main interpreter ────────────────────────────────────────────────────────
+
+export function interpretCommand(rawInput: string, _config?: MagicConfig): ParsedCommand | null {
+  const sanitised = rawInput
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!sanitised) return null;
+
+  const aliased = expandCommandAlias(sanitised);
+  // tolerate `magic <verb>` prefix
+  const stripped = aliased.replace(/^magic\s+/i, '');
+  const normalized = normalizeAssetText(normalizeNumberWords(stripped));
+  const lower = normalized.toLowerCase();
+
+  // ─── Limit order (must run BEFORE open since both can start with side) ───
+  if (/^limit\b/.test(lower)) {
+    const r = parseLimitOrder(lower);
+    if (r) return r;
+  }
+
+  // ─── Set TP/SL with explicit market+side ────────────────────────────────
+  // "set tp SOL long $95", "set sl BTC short to 60000"
+  {
+    const m = lower.match(/^set\s+(tp|sl)\s+([a-z]+)\s+(long|short|buy|sell)\s+(?:to\s+|at\s+|@\s*)?\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const side = parseSide(m[3]);
+      if (side) {
+        return {
+          alias: 'trigger-order',
+          params: {
+            market: resolveMarket(m[2]),
+            side,
+            isStopLoss: m[1] === 'sl',
+            price: parseFloat(m[4]),
+          },
+        };
+      }
+    }
+  }
+  // "set tp 95 for SOL long", "set sl $80 on btc short"
+  {
+    const m = lower.match(/^set\s+(tp|sl)\s+\$?(\d+(?:\.\d+)?)\s+(?:for|on|to)?\s*([a-z]+)\s+(long|short|buy|sell)$/);
+    if (m) {
+      const side = parseSide(m[4]);
+      if (side) {
+        return {
+          alias: 'trigger-order',
+          params: {
+            market: resolveMarket(m[3]),
+            side,
+            isStopLoss: m[1] === 'sl',
+            price: parseFloat(m[2]),
+          },
+        };
+      }
+    }
+  }
+  // "set SOL long tp 100 sl 70" — combined (both triggers)
+  // "set tp 100 sl 70 sol long" — combined
+  if (/^set\b/.test(lower)) {
+    const after = lower.replace(/^set\s+/, '');
+    const { tp, sl, rest } = extractTpSl(after);
+    if (tp !== undefined || sl !== undefined) {
+      // Find market + side in the remaining tokens.
+      const sideM = rest.match(/\b(long|short|buy|sell)\b/);
+      const side = sideM ? parseSide(sideM[1]) : null;
+      const remainder = rest.replace(/\b(long|short|buy|sell)\b/, ' ')
+        .replace(/\b(set|for|on|to|and|the|a|an|my|position)\b/g, '')
+        .replace(/\s+/g, ' ').trim();
+      if (side && remainder) {
+        const market = resolveMarket(remainder);
+        if (isKnownMarket(market)) {
+          return {
+            alias: 'set-triggers',
+            params: { market, side, ...(tp !== undefined ? { tp } : {}), ...(sl !== undefined ? { sl } : {}) },
+          };
+        }
+      }
+    }
+  }
+
+  // ─── TP/SL shortcut: "tp sol 100", "sl btc 60000" (side auto-detected) ──
+  {
+    const m = lower.match(/^(tp|sl)\s+([a-z]+)\s+(long|short|buy|sell)?\s*\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const market = resolveMarket(m[2]);
+      const sideStr = m[3] ? parseSide(m[3]) : null;
+      const price = parseFloat(m[4]);
+      if (isKnownMarket(market) && Number.isFinite(price) && price > 0) {
+        return {
+          alias: 'trigger-order',
+          params: {
+            market,
+            ...(sideStr ? { side: sideStr } : {}),
+            isStopLoss: m[1] === 'sl',
+            price,
+          },
+        };
+      }
+    }
+  }
+
+  // ─── Remove TP/SL: "remove tp SOL long" ──────────────────────────────────
+  {
+    const m = lower.match(/^(?:remove|cancel)\s+(tp|sl)\s+([a-z]+)(?:\s+(long|short|buy|sell))?$/);
+    if (m) {
+      const market = resolveMarket(m[2]);
+      if (isKnownMarket(market)) {
+        return {
+          alias: 'cancel-trigger',
+          params: { market, isStopLoss: m[1] === 'sl' },
+        };
+      }
+    }
+  }
+
+  // ─── Positions / Portfolio (natural variants) ────────────────────────────
+  if (/^(?:my\s+positions?|show\s+positions?|open\s+positions?|positions?|holdings?)$/.test(lower)) {
+    return { alias: 'portfolio', params: {} };
+  }
+
+  // ─── Deposit / Withdraw natural forms ─────────────────────────────────────
+  // "deposit 50 USDC", "deposit USDC 50", "fund 50 USDC", "add 50 USDC to vault"
+  {
+    const m = lower.match(/^(?:deposit|fund)\s+\$?(\d+(?:\.\d+)?)\s+([a-z]+)$/);
+    if (m) {
+      const token = m[2].toUpperCase();
+      return { alias: 'deposit', params: { token, amount: parseFloat(m[1]) } };
+    }
+  }
+  {
+    const m = lower.match(/^(?:deposit|fund)\s+([a-z]+)\s+\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const token = m[1].toUpperCase();
+      return { alias: 'deposit', params: { token, amount: parseFloat(m[2]) } };
+    }
+  }
+  {
+    const m = lower.match(/^withdraw\s+\$?(\d+(?:\.\d+)?)\s+([a-z]+)$/);
+    if (m) {
+      const token = m[2].toUpperCase();
+      return { alias: 'withdraw', params: { token, amount: parseFloat(m[1]) } };
+    }
+  }
+  {
+    const m = lower.match(/^withdraw\s+([a-z]+)\s+\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const token = m[1].toUpperCase();
+      return { alias: 'withdraw', params: { token, amount: parseFloat(m[2]) } };
+    }
+  }
+
+  // ─── Increase variants: "size up", "grow", "increase", "scale" ───────────
+  {
+    const m = lower.match(/^(?:increase|size\s+up|grow|scale|add\s+size)\s+([a-z]+)\s+(long|short|buy|sell)\s+\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const side = parseSide(m[2]);
+      const market = resolveMarket(m[1]);
+      if (side && isKnownMarket(market)) {
+        return { alias: 'increase', params: { market, side, sizeUsd: parseFloat(m[3]) } };
+      }
+    }
+  }
+
+  // ─── Reverse / Flip ──────────────────────────────────────────────────────
+  {
+    const m = lower.match(/^(?:reverse|flip)\s+(?:position\s+)?([a-z]+)(?:\s+(long|short|buy|sell))?$/);
+    if (m) {
+      const market = resolveMarket(m[1]);
+      if (isKnownMarket(market)) {
+        const side = m[2] ? parseSide(m[2]) : 'long';
+        return { alias: 'reverse', params: { market, side: side ?? 'long' } };
+      }
+    }
+  }
+
+  // ─── Close all ───────────────────────────────────────────────────────────
+  if (/^(?:close\s+all|close-all|closeall|exit\s+all)(?:\s+positions?)?$/.test(lower)) {
+    return { alias: 'close-all', params: {} };
+  }
+
+  // ─── Close with partial percent: "close 50% of SOL long" ────────────────
+  {
+    const m = lower.match(/^(?:close|exit|sell)\s+(\d+(?:\.\d+)?)\s*(?:%|percent)\s+(?:of\s+)?(?:my\s+)?([a-z]+)\s+(long|short|buy|sell)$/);
+    if (m) {
+      const side = parseSide(m[3]);
+      const market = resolveMarket(m[2]);
+      if (side && isKnownMarket(market)) {
+        return {
+          alias: 'partial-close',
+          params: { market, side, sizePercent: parseFloat(m[1]) },
+        };
+      }
+    }
+  }
+  // ─── Close with partial $ amount: "close $20 of SOL long" ───────────────
+  {
+    const m = lower.match(/^(?:close|exit|sell)\s+\$?(\d+(?:\.\d+)?)\s+(?:of\s+|from\s+)?(?:my\s+)?([a-z]+)\s+(long|short|buy|sell)$/);
+    if (m) {
+      const side = parseSide(m[3]);
+      const market = resolveMarket(m[2]);
+      if (side && isKnownMarket(market)) {
+        return {
+          alias: 'partial-close',
+          params: { market, side, sizeUsd: parseFloat(m[1]) },
+        };
+      }
+    }
+  }
+  // ─── Close with optional partial suffix: "close SOL long 50%" / "$20" ───
+  {
+    const m = lower.match(/^(?:close|exit|sell)\s+(?:my\s+)?([a-z]+)\s+(long|short|buy|sell)(?:\s+position)?\s*(.*)$/);
+    if (m) {
+      const side = parseSide(m[2]);
+      const market = resolveMarket(m[1]);
+      if (side && isKnownMarket(market)) {
+        const suffix = m[3].trim();
+        if (suffix) {
+          const pctM = suffix.match(/^(\d+(?:\.\d+)?)\s*(?:%|percent)$/);
+          const amtM = suffix.match(/^\$?(\d+(?:\.\d+)?)$/);
+          if (pctM) return { alias: 'partial-close', params: { market, side, sizePercent: parseFloat(pctM[1]) } };
+          if (amtM) return { alias: 'partial-close', params: { market, side, sizeUsd: parseFloat(amtM[1]) } };
+        }
+        return { alias: 'close', params: { market, side } };
+      }
+    }
+  }
+  // Close without side — let the tool auto-detect
+  {
+    const m = lower.match(/^(?:close|exit|sell)\s+(?:my\s+)?([a-z]+)(?:\s+position)?$/);
+    if (m) {
+      const market = resolveMarket(m[1]);
+      if (isKnownMarket(market)) return { alias: 'close', params: { market } };
+    }
+  }
+
+  // ─── Add collateral: "add $50 to SOL long" / no side ────────────────────
+  {
+    const m = lower.match(/^add\s+(?:collateral\s+(?:of\s+)?)?\$?(\d+(?:\.\d+)?)\s+(?:dollars?\s+)?(?:collateral\s+)?(?:to\s+|on\s+)?(?:my\s+)?([a-z]+)\s+(long|short|buy|sell)$/);
+    if (m) {
+      const side = parseSide(m[3]);
+      const market = resolveMarket(m[2]);
+      if (side && isKnownMarket(market)) {
+        return { alias: 'add-collateral', params: { market, side, amount: parseFloat(m[1]) } };
+      }
+    }
+  }
+  {
+    const m = lower.match(/^add\s+(?:collateral\s+(?:of\s+)?)?\$?(\d+(?:\.\d+)?)\s+(?:dollars?\s+)?(?:collateral\s+)?(?:to\s+|on\s+)?(?:my\s+)?([a-z]+)$/);
+    if (m) {
+      const market = resolveMarket(m[2]);
+      if (isKnownMarket(market)) return { alias: 'add-collateral', params: { market, amount: parseFloat(m[1]) } };
+    }
+  }
+  // ─── Remove collateral: "remove $20 from SOL long" / no side ────────────
+  {
+    const m = lower.match(/^remove\s+\$?(\d+(?:\.\d+)?)\s+(?:dollars?\s+)?(?:collateral\s+)?(?:from\s+|on\s+)?(?:my\s+)?([a-z]+)\s+(long|short|buy|sell)$/);
+    if (m) {
+      const side = parseSide(m[3]);
+      const market = resolveMarket(m[2]);
+      if (side && isKnownMarket(market)) {
+        return { alias: 'remove-collateral', params: { market, side, amount: parseFloat(m[1]) } };
+      }
+    }
+  }
+  {
+    const m = lower.match(/^remove\s+\$?(\d+(?:\.\d+)?)\s+(?:dollars?\s+)?(?:collateral\s+)?(?:from\s+|on\s+)?(?:my\s+)?([a-z]+)$/);
+    if (m) {
+      const market = resolveMarket(m[2]);
+      if (isKnownMarket(market)) return { alias: 'remove-collateral', params: { market, amount: parseFloat(m[1]) } };
+    }
+  }
+
+  // ─── Increase: "increase SOL long 10" / "size up SOL 5" ─────────────────
+  {
+    const m = lower.match(/^(?:increase|size\s+up|grow)\s+([a-z]+)\s+(long|short|buy|sell)\s+\$?(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const side = parseSide(m[2]);
+      const market = resolveMarket(m[1]);
+      if (side && isKnownMarket(market)) {
+        return { alias: 'increase', params: { market, side, sizeUsd: parseFloat(m[3]) } };
+      }
+    }
+  }
+
+  // ─── Cancel limit by index (delegated alias parser handles this too) ────
+  if (/^cancel\s+(?:order\s+)?(?:#)?(?:order-)?(\d+)$/.test(lower)) {
+    const m = lower.match(/^cancel\s+(?:order\s+)?(?:#)?(?:order-)?(\d+)$/);
+    if (m) return { alias: 'cancel', params: { target: m[1] } };
+  }
+  if (/^cancel\s+all$/.test(lower)) return { alias: 'cancel', params: { target: 'all' } };
+
+  // ─── Price: "price of SOL", "SOL price", "btc" alone ────────────────────
+  {
+    if (/^all\s+markets$/.test(lower)) return { alias: 'markets', params: {} };
+    const m = lower.match(/^(?:price\s+of\s+)?([a-z\s]+?)\s*(?:price)?$/);
+    if (m) {
+      const market = resolveMarket(m[1].trim());
+      if (isKnownMarket(market)) return { alias: 'price', params: { market } };
+    }
+  }
+
+  // ─── Flexible OPEN — last attempt before fuzzy fallback ─────────────────
+  {
+    const hasSide = /\b(long|short|buy|sell)\b/.test(lower);
+    const hasNumbers = /\d/.test(lower);
+    const openPrefixes = /^(?:open|enter|long|short|buy|sell|please|pls|yo|hey|ok|okay|i|just|let|can|go)\b/.test(lower);
+    const marketSidePattern = /^[a-z]+\s+(?:long|short|buy|sell)\b/.test(lower);
+    const numberFirst = /^\d/.test(lower);
+    const hasLevPattern = /\d+\s*x\b/i.test(lower);
+
+    if (hasNumbers && (openPrefixes || marketSidePattern || (numberFirst && hasSide) || hasLevPattern)) {
+      const r = flexParseOpen(lower);
+      if (r) return r;
+      const corrected = fuzzyCorrect(lower);
+      if (corrected !== lower) {
+        const r2 = flexParseOpen(corrected);
+        if (r2) return r2;
+      }
+    }
+    if (hasNumbers && !hasSide) {
+      const corrected = fuzzyCorrect(lower);
+      if (corrected !== lower) {
+        const r = flexParseOpen(corrected);
+        if (r) return r;
+      }
+    }
+  }
+
+  return null;
+}

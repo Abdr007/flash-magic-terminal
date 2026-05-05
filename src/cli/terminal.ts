@@ -1,0 +1,1101 @@
+/**
+ * Single-mode REPL for the Flash Magic Terminal.
+ *
+ * Behaviour:
+ *  - Loads `MagicConfig`, opens the wallet, renders the futuristic banner.
+ *  - Pre-warms a `MagicTradeClient` so the first trade pays no cold-start cost.
+ *  - Accepts both verb-first (`open SOL long 5 2`) and side-first (`long SOL 5 2x`)
+ *    free-form syntax, then dispatches to a registered tool.
+ *  - Commands run sequentially (no concurrent signs) and each prints a latency
+ *    pill once the tool completes.
+ */
+
+import { createInterface, Interface } from 'readline';
+import chalk from 'chalk';
+import { Connection, PublicKey } from '@solana/web3.js';
+import { PoolConfig as MagicSDK_PoolConfig } from '@flash_trade/magic-trade-client';
+
+import type { MagicConfig, ToolContext, ToolResult } from '../types/index.js';
+import { ToolEngine, getEngine } from '../tools/engine.js';
+import { prewarmMagicClient, shutdownMagicClients, journalMagicTrade } from '../tools/magic-tools.js';
+import { WalletManager } from '../wallet/walletManager.js';
+import { initSigningGuard } from '../security/signing-guard.js';
+import { initLogger, getLogger, LogLevel } from '../utils/logger.js';
+import { renderSession } from './banner.js';
+import { interpretCommand, configureSymbols } from './interpreter.js';
+import { c, latencyPill } from './magic-theme.js';
+import { recordMagicAction } from './magic-session-stats.js';
+import { homedir } from 'os';
+import { join } from 'path';
+import { stopMagicAlerts } from '../monitor/magic-alerts.js';
+
+// ─── Symbol resolution from PoolConfig ────────────────────────────────────────
+
+let _magicSymCache: { key: string; symbols: Set<string>; aliases: Map<string, string> } | null = null;
+
+function getMagicSymbolSet(network: string, pool: string): { symbols: Set<string>; aliases: Map<string, string> } {
+  const key = `${network}:${pool}`;
+  if (_magicSymCache && _magicSymCache.key === key) return _magicSymCache;
+  const symbols = new Set<string>();
+  const aliases = new Map<string, string>();
+  try {
+    const cluster = network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const p = MagicSDK_PoolConfig.fromIdsByName(pool, cluster);
+    for (const cu of p.custodies) symbols.add(cu.symbol.toUpperCase());
+  } catch {
+    /* best-effort — empty set falls through to side-first parser failure */
+  }
+  const ALIAS_MAP: Record<string, string[]> = {
+    // Stables — DO NOT alias "usd"/"dollar"/"dollars" here. Those are unit
+    // words used in commands like "for 100 dollars" and aliasing them to
+    // USDC breaks the natural-language limit parser.
+    USDC: ['usdc'],
+    // Crypto
+    SOL:  ['solana', 'sol-perp', 'solperp'],
+    BTC:  ['bitcoin', 'btc-perp', 'btcperp', 'xbt'],
+    ETH:  ['ethereum', 'ether', 'eth-perp', 'ethperp'],
+    BNB:  ['binance', 'binancecoin', 'bnb-perp'],
+    MON:  ['monad'],
+    SUI:  ['sui'],
+    HYPE: ['hyperliquid', 'hype-perp'],
+    ZEC:  ['zcash'],
+    // Equities — common typos & full names
+    SPY:  ['sp500', 's&p', 's&p500', 'spx', 'sandp', 'sandp500'],
+    AAPL: ['apple', 'aapl-perp'],
+    TSLA: ['tesla'],
+    NVDA: ['nvidia'],
+    AMZN: ['amazon'],
+    INTC: ['intel'],
+    LLY:  ['eli lilly', 'lilly'],
+    TXN:  ['texas instruments', 'texasinstruments'],
+    TSM:  ['taiwan semiconductor', 'taiwansemi', 'tsmc'],
+    // FX
+    EUR:    ['euro', 'eur-usd', 'eurusd'],
+    GBP:    ['pound', 'sterling', 'cable', 'gbp-usd', 'gbpusd'],
+    USDJPY: ['jpy', 'yen', 'japanese yen', 'usd-jpy', 'usdjpy'],
+    USDCNH: ['cnh', 'yuan', 'renminbi', 'rmb', 'usd-cnh'],
+    // Metals
+    XAU: ['gold', 'gld'],
+    XAG: ['silver', 'slv'],
+    // Commodities
+    CRUDEOIL: ['crude', 'oil', 'wti', 'crude oil', 'crudeoil', 'brent'],
+    NATGAS:   ['natgas', 'nat gas', 'gas', 'naturalgas', 'natural gas', 'ng'],
+    COPPER:   ['copper'],
+  };
+  for (const [canon, names] of Object.entries(ALIAS_MAP)) {
+    if (!symbols.has(canon)) continue;
+    for (const n of names) aliases.set(n.toLowerCase(), canon);
+  }
+  _magicSymCache = { key, symbols, aliases };
+  return _magicSymCache;
+}
+
+// ─── Open-position parser ─────────────────────────────────────────────────────
+
+function parseOpenArgs(
+  argString: string,
+  network: string,
+  pool: string,
+): { market: string; side: 'long' | 'short'; collateral: number; leverage: number; tp?: number; sl?: number } | null {
+  const { symbols, aliases } = getMagicSymbolSet(network, pool);
+  // Pull `tp <price>` and `sl <price>` pairs out FIRST so they don't get
+  // swept up by the natural-language number collector below.
+  let tp: number | undefined;
+  let sl: number | undefined;
+  let preStripped = argString
+    .toLowerCase()
+    .replace(/\$(\d)/g, '$1');
+  preStripped = preStripped.replace(
+    /\b(tp|takeprofit|take-profit)\s+(\d+(?:\.\d+)?)\b/gi,
+    (_m, _kw, num) => { tp = parseFloat(num); return ''; },
+  );
+  preStripped = preStripped.replace(
+    /\b(sl|stoploss|stop-loss)\s+(\d+(?:\.\d+)?)\b/gi,
+    (_m, _kw, num) => { sl = parseFloat(num); return ''; },
+  );
+
+  const cleaned = preStripped
+    .replace(/\b(?:with|for|on|at|to|in|of|using|and|the|a|an|my|position|collateral|dollars?|bucks?|usd|usdc|leverage|lev|set)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const tokens = cleaned.split(/\s+/);
+
+  let side: 'long' | 'short' | undefined;
+  let leverage: number | undefined;
+  let collateral: number | undefined;
+  let market: string | undefined;
+  const numbers: number[] = [];
+
+  for (const tok of tokens) {
+    if (tok === 'long' || tok === 'short' || tok === 'buy' || tok === 'sell') {
+      side = tok === 'short' || tok === 'sell' ? 'short' : 'long';
+      continue;
+    }
+    const levM = tok.match(/^(\d+(?:\.\d+)?)x$/i);
+    if (levM) { leverage = parseFloat(levM[1]); continue; }
+    if (/^\d+(?:\.\d+)?$/.test(tok)) { numbers.push(parseFloat(tok)); continue; }
+    const upper = tok.toUpperCase();
+    if (symbols.has(upper)) { market = upper; continue; }
+    const aliased = aliases.get(tok);
+    if (aliased) market = aliased;
+  }
+
+  if (numbers.length === 1 && leverage !== undefined) collateral = numbers[0];
+  else if (numbers.length >= 2) {
+    if (leverage === undefined) {
+      const sorted = [...numbers].sort((a, b) => a - b);
+      leverage = sorted[0];
+      collateral = sorted[1];
+    } else collateral = numbers[0];
+  }
+
+  if (!market || !side || !Number.isFinite(collateral) || !Number.isFinite(leverage)) return null;
+  if ((collateral as number) <= 0 || (leverage as number) <= 0) return null;
+  return {
+    market,
+    side,
+    collateral: collateral as number,
+    leverage: leverage as number,
+    ...(tp !== undefined && tp > 0 ? { tp } : {}),
+    ...(sl !== undefined && sl > 0 ? { sl } : {}),
+  };
+}
+
+// ─── Verb dispatch ────────────────────────────────────────────────────────────
+
+const TRADE_VERBS = new Set(['long', 'short', 'buy', 'sell']);
+
+// CLI verb → tool alias (engine resolves the right ToolDefinition).
+const VERB_ALIASES: Record<string, string> = {
+  portfolio: 'portfolio', positions: 'portfolio',
+  status: 'status', inspect: 'inspect', markets: 'markets',
+  delegation: 'delegation', setup: 'setup',
+  deposit: 'deposit', withdraw: 'withdraw',
+  vault: 'vault', settle: 'settle', faucet: 'faucet',
+  account: 'account', acc: 'account',
+  price: 'price',
+  open: 'open', close: 'close', reverse: 'reverse', increase: 'increase',
+  'partial-close': 'partial-close', partial: 'partial-close',
+  'add-collateral': 'add-collateral', add: 'add-collateral',
+  'remove-collateral': 'remove-collateral', remove: 'remove-collateral',
+  limit: 'place-limit', 'place-limit': 'place-limit',
+  orders: 'orders',
+  cancel: 'cancel',
+  'cancel-limit': 'cancel-limit',
+  trigger: 'trigger-order', 'trigger-order': 'trigger-order',
+  tp: 'trigger-order', sl: 'trigger-order',
+  set: 'set-triggers',
+  'cancel-trigger': 'cancel-trigger',
+  liquidate: 'liquidate',
+  'close-all': 'close-all', closeall: 'close-all',
+  history: 'history', trades: 'history', journal: 'history',
+  dashboard: 'dashboard',
+  alerts: 'alerts',
+  'er-health': 'er-health', er: 'er-health', health: 'er-health',
+  verify: 'verify',
+};
+
+interface ParsedCommand {
+  alias: string;
+  params: Record<string, unknown>;
+}
+
+const N = (s: string | undefined): number | undefined => {
+  if (!s) return undefined;
+  const m = s.match(/^(\d+(?:\.\d+)?)(?:x)?$/i);
+  return m ? parseFloat(m[1]) : undefined;
+};
+const sideOf = (s: string | undefined): 'long' | 'short' | undefined =>
+  s === 'long' || s === 'short' ? s : undefined;
+
+/**
+ * Per-alias positional grammar. Each entry parses `args` into the exact param
+ * shape the underlying Zod schema expects. Returning `null` indicates a usage
+ * error and surfaces as "unknown command" / a clean schema-validation message.
+ */
+const ARG_PARSERS: Record<string, (args: string[], rawRest: string) => Record<string, unknown>> = {
+  // — read-only commands
+  portfolio: () => ({}),
+  status: () => ({}),
+  inspect: () => ({}),
+  delegation: () => ({}),
+  setup: () => ({}),
+  vault: () => ({}),
+  account: () => ({}),
+  faucet: () => ({}),
+  verify: () => ({}),
+  'close-all': () => ({}),
+  dashboard: () => ({}),
+  'er-health': () => ({}),
+
+  history: ([n]) => (n && /^\d+$/.test(n) ? { limit: parseInt(n, 10) } : {}),
+  orders: () => ({}),
+  cancel: (args) => {
+    // Skip leading kind hints (`order`, `limit`, `trigger`, `tp`, `sl`) so
+    // `cancel order 0` and `cancel limit 0` both resolve cleanly.
+    const KINDS = new Set(['limit', 'trigger', 'tp', 'sl']);
+    for (const a of args) {
+      if (KINDS.has(a.toLowerCase())) continue;
+      if (a.toLowerCase() === 'all' || a === '*') return { target: 'all' };
+      // Numeric or range like `0`, `0..4`, `0-4`
+      if (/^\d/.test(a)) return { target: a };
+    }
+    return {};
+  },
+  markets: ([cat]) => (cat ? { category: cat.toLowerCase() } : {}),
+  price: ([m]) => ({ market: (m ?? '').toUpperCase() }),
+  alerts: ([action]) => ({ action: (action ?? 'status').toLowerCase() }),
+  settle: ([sym]) => (sym ? { symbol: sym.toUpperCase() } : {}),
+
+  // — vault
+  deposit: ([token, amt]) => ({ token: (token ?? '').toUpperCase(), amount: N(amt) }),
+  withdraw: ([token, amt]) => ({ token: (token ?? '').toUpperCase(), amount: N(amt) }),
+
+  // — trading (close / reverse / partial / increase / collateral)
+  close: ([m, s, recv]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    ...(recv ? { receiveToken: recv.toUpperCase() } : {}),
+  }),
+  reverse: ([m, s, coll, lev]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    ...(coll !== undefined ? { collateral: N(coll) } : {}),
+    ...(lev !== undefined ? { leverage: N(lev) } : {}),
+  }),
+  'partial-close': ([m, s, sz]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    sizeUsd: N(sz),
+  }),
+  increase: ([m, s, sz, addColl]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    sizeUsd: N(sz),
+    ...(addColl !== undefined ? { addCollateralUsd: N(addColl) } : {}),
+  }),
+  'add-collateral': ([m, s, amt]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    amount: N(amt),
+  }),
+  'remove-collateral': ([m, s, amt]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    amount: N(amt),
+  }),
+
+  // — orders
+  'place-limit': (args) => {
+    const [m, s, price, coll, lev, ...rest] = args;
+    const params: Record<string, unknown> = {
+      market: (m ?? '').toUpperCase(),
+      side: sideOf(s?.toLowerCase()),
+      limitPrice: N(price),
+      collateral: N(coll),
+      leverage: N(lev),
+    };
+    // Parse trailing `tp <price>` / `sl <price>` pairs (filler words like
+    // `set`, `with`, `and`, `to` are stripped earlier in parseCommand).
+    for (let i = 0; i < rest.length - 1; i++) {
+      const tok = rest[i].toLowerCase();
+      const next = rest[i + 1];
+      if ((tok === 'tp' || tok === 'takeprofit' || tok === 'take-profit') && next) {
+        params.tp = N(next);
+        i++;
+      } else if ((tok === 'sl' || tok === 'stoploss' || tok === 'stop-loss') && next) {
+        params.sl = N(next);
+        i++;
+      }
+    }
+    return params;
+  },
+  'trigger-order': ([m, s, price, kind, sz]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    price: N(price),
+    isStopLoss: (kind ?? '').toLowerCase() === 'sl' || (kind ?? '').toLowerCase() === 'stoploss',
+    ...(sz !== undefined ? { sizeUsd: N(sz) } : {}),
+  }),
+  'cancel-limit': ([m, s, id]) => ({
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+    orderId: id !== undefined ? parseInt(id, 10) : undefined,
+  }),
+  'cancel-trigger': ([m, id, kind]) => ({
+    market: (m ?? '').toUpperCase(),
+    orderId: id !== undefined ? parseInt(id, 10) : undefined,
+    isStopLoss: (kind ?? '').toLowerCase() === 'sl' || (kind ?? '').toLowerCase() === 'stoploss',
+  }),
+  liquidate: ([owner, m, s]) => ({
+    positionOwner: owner ?? '',
+    market: (m ?? '').toUpperCase(),
+    side: sideOf(s?.toLowerCase()),
+  }),
+  // `set tp <price> sl <price>` attaches BOTH triggers to an existing position
+  // in any natural order. Filler words (set/and/to/on) are pre-stripped.
+  // Examples:
+  //   set tp 100 sl 50 sol long
+  //   set sol long tp 100 sl 50
+  //   tp 100 sl 50 sol long
+  'set-triggers': (args) => {
+    const params: Record<string, unknown> = {};
+    for (let i = 0; i < args.length; i++) {
+      const tok = args[i].toLowerCase();
+      if (tok === 'long' || tok === 'short') { params.side = tok; continue; }
+      const upper = args[i].toUpperCase();
+      if (/^[A-Z]+$/.test(upper) && upper.length <= 12 && tok !== 'tp' && tok !== 'sl') {
+        if (!params.market) params.market = upper;
+        continue;
+      }
+      if ((tok === 'tp' || tok === 'takeprofit' || tok === 'take-profit') && args[i + 1]) {
+        params.tp = N(args[++i]); continue;
+      }
+      if ((tok === 'sl' || tok === 'stoploss' || tok === 'stop-loss') && args[i + 1]) {
+        params.sl = N(args[++i]); continue;
+      }
+    }
+    return params;
+  },
+};
+
+/**
+ * One-line usage hint per alias, appended when Zod validation rejects user
+ * input. Friendlier than the raw schema error.
+ */
+const USAGE_HINTS: Record<string, string> = {
+  open: 'open <market> <long|short> <collateral> <leverage>     e.g. `open SOL long 5 2`',
+  close: 'close <market> <long|short>                           e.g. `close SOL long`',
+  reverse: 'reverse <market> <long|short>                         e.g. `reverse SOL long`',
+  increase: 'increase <market> <long|short> <sizeUsd>             e.g. `increase SOL long 10`',
+  'partial-close': 'partial <market> <long|short> <sizeUsd>             e.g. `partial SOL long 5`',
+  'add-collateral': 'add <market> <long|short> <amountUsd>               e.g. `add SOL long 5`',
+  'remove-collateral': 'remove <market> <long|short> <amountUsd>            e.g. `remove SOL long 5`',
+  'place-limit': 'limit <market> <long|short> <price> <coll> <lev>    e.g. `limit SOL long 80 50 2`',
+  'trigger-order': 'trigger <market> <long|short> <price> <tp|sl>       e.g. `trigger SOL long 95 tp`',
+  'set-triggers': 'set <market> <long|short> tp <price> sl <price>       e.g. `set SOL long tp 100 sl 70`',
+  tp: 'tp <market> <long|short> <price>                    e.g. `tp SOL long 95`',
+  sl: 'sl <market> <long|short> <price>                    e.g. `sl SOL long 80`',
+  cancel: 'cancel <N> | cancel all | cancel 0..4                     run `orders` first to see indices',
+  'cancel-limit': 'cancel-limit <market> <long|short> <orderId>       e.g. `cancel-limit SOL long 0`',
+  'cancel-trigger': 'cancel-trigger <market> <orderId> <tp|sl>           e.g. `cancel-trigger SOL 0 tp`',
+  liquidate: 'liquidate <ownerPubkey> <market> <long|short>       e.g. `liquidate 7Gv4… SOL long`',
+  deposit: 'deposit <token> <amount>                            e.g. `deposit USDC 50`',
+  withdraw: 'withdraw <token> <amount>                           e.g. `withdraw USDC 25`',
+  price: 'price <market>                                      e.g. `price SOL`',
+  alerts: 'alerts <on|off|status>                              e.g. `alerts on`',
+  settle: 'settle [token]                                      e.g. `settle USDC`',
+};
+
+/** Test-only export of the internal parser. */
+export function parseCommandForTest(line: string, config: MagicConfig): ParsedCommand | null {
+  return parseCommand(line, config);
+}
+
+function parseCommand(line: string, config: MagicConfig): ParsedCommand | null {
+  // Make sure the interpreter knows about this pool's symbols + aliases so
+  // `resolveMarket` and `isKnownMarket` work. Idempotent — `configureSymbols`
+  // just updates the cached sets.
+  try {
+    const { symbols, aliases } = getMagicSymbolSet(config.network, config.poolName);
+    configureSymbols(symbols, aliases.entries());
+  } catch { /* fall through */ }
+
+  // First try the v1-style flexible interpreter — handles natural-language
+  // forms like "yo open a sol long for 10 usd at 2x", number words, fuzzy
+  // typo correction, free-word-order, partial close with %/$, etc.
+  const flex = interpretCommand(line, config);
+  if (flex) return flex;
+
+  const trimmed = line.trim().replace(/^magic\s+/i, ''); // tolerate `magic <verb>` prefix
+  if (trimmed.length === 0) return null;
+  const parts = trimmed.split(/\s+/);
+  const first = parts[0].toLowerCase();
+  // Strip filler words that humans naturally include after a verb:
+  //   `limit order sol long 80 50 2`     → `limit sol long 80 50 2`
+  //   `place limit sol long 80 50 2`     → `limit sol long 80 50 2` (handled below)
+  //   `cancel limit sol long 0`          → handled in alias map
+  //   `trigger order sol long 95 tp`     → `trigger sol long 95 tp`
+  const FILLERS = new Set(['order', 'an', 'a', 'the', 'set', 'with', 'to', 'and']);
+  const rest = trimmed
+    .slice(parts[0].length)
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => !FILLERS.has(tok.toLowerCase()))
+    .join(' ');
+
+  // Side-first trade verbs: `long SOL 5 2x` / `short BTC 100 3x`
+  if (TRADE_VERBS.has(first)) {
+    const parsed = parseOpenArgs(`${first} ${rest}`, config.network, config.poolName);
+    if (parsed) return { alias: 'open', params: parsed };
+    return { alias: 'open', params: {} };
+  }
+
+  const aliased = VERB_ALIASES[first];
+  if (!aliased) return null;
+
+  // `open` is special — uses the natural-language opener.
+  if (aliased === 'open') {
+    const parsed = parseOpenArgs(rest, config.network, config.poolName);
+    if (parsed) return { alias: 'open', params: parsed };
+    return { alias: 'open', params: {} };
+  }
+
+  // `tp` / `sl` are shortcuts for `trigger-order` with the kind injected.
+  if (first === 'tp' || first === 'sl') {
+    const args = rest.length > 0 ? rest.split(/\s+/) : [];
+    const [m, s, price, sz] = args;
+    return {
+      alias: 'trigger-order',
+      params: {
+        market: (m ?? '').toUpperCase(),
+        side: sideOf(s?.toLowerCase()),
+        price: N(price),
+        isStopLoss: first === 'sl',
+        ...(sz !== undefined ? { sizeUsd: N(sz) } : {}),
+      },
+    };
+  }
+
+  const parser = ARG_PARSERS[aliased];
+  if (!parser) return { alias: aliased, params: {} };
+  const args = rest.length > 0 ? rest.split(/\s+/) : [];
+  return { alias: aliased, params: parser(args, rest) };
+}
+
+
+// ─── Help renderer ────────────────────────────────────────────────────────────
+
+interface HelpEntry { cmd: string; hint: string }
+interface HelpGroup { title: string; entries: HelpEntry[] }
+
+const HELP_GROUPS: HelpGroup[] = [
+  {
+    title: 'Trading',
+    entries: [
+      { cmd: 'long SOL 5 2x',                  hint: 'Open a long (collateral 5 USDC, 2x leverage)' },
+      { cmd: 'short BTC 100 3x',               hint: 'Open a short' },
+      { cmd: 'open SOL long 5 2',              hint: 'Same as `long` but verb-first' },
+      { cmd: 'open SOL long 5 2 tp 100 sl 70', hint: 'Open with take-profit + stop-loss attached' },
+      { cmd: 'close SOL long',                 hint: 'Close a position by symbol + side' },
+      { cmd: 'reverse SOL long',               hint: 'Flip side, inheriting collateral & leverage' },
+      { cmd: 'increase SOL long 10',           hint: 'Grow position size by $10' },
+      { cmd: 'partial SOL long 5',             hint: 'Close $5 of an existing position' },
+      { cmd: 'close 50% of SOL long',          hint: 'Close half by percent' },
+      { cmd: 'close $20 of BTC short',         hint: 'Close $20 by USD amount' },
+      { cmd: 'close all',                      hint: 'Market-close every open position' },
+      { cmd: 'add SOL long 5',                 hint: 'Add 5 USDC of collateral' },
+      { cmd: 'remove SOL long 5',              hint: 'Remove $5 of collateral' },
+    ],
+  },
+  {
+    title: 'Orders',
+    entries: [
+      { cmd: 'limit SOL long 80 50 2',           hint: 'Limit order: open at $80, 50 USDC, 2x' },
+      { cmd: 'limit SOL long 80 50 2 tp 100 sl 70', hint: 'Same with TP/SL prices attached' },
+      { cmd: 'tp SOL long 95',                   hint: 'Take-profit at $95' },
+      { cmd: 'sl SOL long 80',                   hint: 'Stop-loss at $80' },
+      { cmd: 'set SOL long tp 100 sl 70',        hint: 'Attach BOTH TP + SL to an existing position' },
+      { cmd: 'trigger SOL long 95 tp',           hint: 'Equivalent of `tp` (verb-first form)' },
+      { cmd: 'orders',                           hint: 'Show all open limit orders + TP/SL triggers (numbered)' },
+      { cmd: 'cancel 0',                         hint: 'Cancel order #0 from the last `orders` listing' },
+      { cmd: 'cancel 0..4',                      hint: 'Cancel a range of orders' },
+      { cmd: 'cancel all',                       hint: 'Cancel every open order' },
+      { cmd: 'cancel-limit SOL long 0',          hint: 'Old form: cancel limit by market+side+id' },
+      { cmd: 'cancel-trigger SOL 0 tp',          hint: 'Old form: cancel TP/SL by market+id+kind' },
+    ],
+  },
+  {
+    title: 'RPC',
+    entries: [
+      { cmd: 'rpc',                            hint: 'Show active L1 RPC endpoint + latency' },
+      { cmd: 'rpc list',                       hint: 'List every configured endpoint' },
+      { cmd: 'rpc test',                       hint: 'Measure latency of every endpoint' },
+      { cmd: 'rpc set <url>',                  hint: 'Switch primary RPC URL (persists to ~/.magic/config.json)' },
+      { cmd: 'rpc add <url>',                  hint: 'Add a backup RPC endpoint' },
+      { cmd: 'rpc remove <url>',               hint: 'Remove a backup endpoint' },
+    ],
+  },
+  {
+    title: 'Wallet',
+    entries: [
+      { cmd: 'wallet',                         hint: 'Show currently loaded wallet' },
+      { cmd: 'wallet list',                    hint: 'List saved wallets' },
+      { cmd: 'wallet use <name>',              hint: 'Switch to a saved wallet' },
+      { cmd: 'wallet connect <path>',          hint: 'Load a keypair file (transient)' },
+      { cmd: 'wallet disconnect',              hint: 'Clear the loaded keypair' },
+      { cmd: 'wallet tokens',                  hint: 'Show wallet SPL token balances' },
+    ],
+  },
+  {
+    title: 'Vault',
+    entries: [
+      { cmd: 'deposit USDC 50',                hint: 'Fund the basket with 50 USDC' },
+      { cmd: 'deposit SOL 0.1',                hint: 'Deposit 0.1 SOL collateral' },
+      { cmd: 'withdraw USDC 25',               hint: 'Withdraw 25 USDC to wallet' },
+      { cmd: 'vault',                          hint: 'Show per-token balances + locked + available' },
+      { cmd: 'account',                        hint: 'Flash Account vs wallet balance, side-by-side (V2)' },
+      { cmd: 'settle',                         hint: 'Drain pending credits/debits across all custodies' },
+      { cmd: 'settle USDC',                    hint: 'Settle one custody only' },
+    ],
+  },
+  {
+    title: 'Portfolio & Markets',
+    entries: [
+      { cmd: 'portfolio',                      hint: 'On-chain positions (entry, mark, PnL, liq)' },
+      { cmd: 'dashboard',                      hint: 'Vault + positions + ER health + recent trades' },
+      { cmd: 'history',                        hint: 'Recent trade journal (local)' },
+      { cmd: 'markets',                        hint: 'All tradable markets, grouped, with leverage caps' },
+      { cmd: 'markets crypto',                 hint: 'Filter to a category' },
+      { cmd: 'price SOL',                      hint: 'Live oracle price for a market' },
+      { cmd: 'inspect',                        hint: 'Pool, program, custodies, delegation summary' },
+      { cmd: 'verify',                         hint: 'CLI/UI parity audit — basket, deposits, positions' },
+      { cmd: 'monitor',                        hint: 'Live market monitor TUI — Pyth prices, OI, long/short (q to exit)' },
+      { cmd: 'er',                             hint: 'ER router health — latency, last error, failures' },
+    ],
+  },
+];
+
+function renderHelp(_engine: ToolEngine): string {
+  const lines: string[] = [];
+  lines.push('');
+  lines.push(`  ${c.teal.bold('FLASH MAGIC TERMINAL')}  ${c.muted('— Command Reference')}`);
+  lines.push(`  ${c.faint('━'.repeat(72))}`);
+  lines.push('');
+
+  for (const group of HELP_GROUPS) {
+    lines.push(`  ${c.cyan.bold(group.title)}`);
+    const cmdWidth = Math.max(...group.entries.map((e) => e.cmd.length)) + 4;
+    for (const e of group.entries) {
+      lines.push(`    ${c.primary(e.cmd.padEnd(cmdWidth))}${c.muted(e.hint)}`);
+    }
+    lines.push('');
+  }
+
+  lines.push(`  ${c.faint('━'.repeat(72))}`);
+  lines.push(`    ${c.primary('help'.padEnd(34))}${c.muted('Show this reference')}`);
+  lines.push(`    ${c.primary('clear'.padEnd(34))}${c.muted('Clear the screen')}`);
+  lines.push(`    ${c.primary('exit'.padEnd(34))}${c.muted('Close the terminal')}`);
+  lines.push('');
+  lines.push(`  ${c.muted('Quick start:')}  ${c.teal.bold('account')} ${c.muted('→')} ${c.teal.bold('deposit USDC 50')} ${c.muted('→')} ${c.teal.bold('long SOL 5 2x')} ${c.muted('→')} ${c.teal.bold('monitor')}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+// ─── Magic Terminal ───────────────────────────────────────────────────────────
+
+export class MagicTerminal {
+  private config: MagicConfig;
+  private walletManager: WalletManager;
+  private engine: ToolEngine;
+  private context: ToolContext;
+  private rl: Interface;
+  private processing = false;
+
+  constructor(config: MagicConfig, walletManager: WalletManager) {
+    this.config = config;
+    this.walletManager = walletManager;
+    this.engine = getEngine();
+    this.context = { walletManager, config };
+    this.rl = createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      prompt: this.makePrompt(),
+      terminal: true,
+    });
+  }
+
+  private makePrompt(): string {
+    return `${c.teal.bold('flash')} ${c.muted('›')} `;
+  }
+
+  /**
+   * Cold-start path: render banner, pre-warm the SDK client, install signal
+   * handlers, then enter the readline loop.
+   */
+  async start(): Promise<void> {
+    initLogger({
+      logFile: join(homedir(), '.magic', 'magic.log'),
+      level: LogLevel.Info,
+    });
+    initSigningGuard({
+      maxCollateralPerTrade: this.config.maxCollateralPerTrade,
+      maxPositionSize: this.config.maxPositionSize,
+      maxLeverage: this.config.maxLeverage,
+      maxTradesPerMinute: this.config.maxTradesPerMinute,
+      minDelayBetweenTradesMs: this.config.minDelayBetweenTradesMs,
+    });
+
+    const programId = this.resolveProgramId();
+    process.stdout.write(
+      renderSession({
+        network: this.config.network,
+        pool: this.config.poolName,
+        programId,
+        walletAddress: this.walletManager.address ?? undefined,
+        erUrl: this.config.erRpcUrl,
+      }),
+    );
+
+    // Pre-warm the SDK client so the first trade is fast.
+    if (this.walletManager.isConnected) {
+      const kp = this.walletManager.getKeypair();
+      if (kp) {
+        try {
+          prewarmMagicClient({
+            walletKeypair: kp,
+            network: this.config.network,
+            poolName: this.config.poolName,
+            erEndpoint: this.config.erRpcUrl,
+            l1Url: this.config.l1RpcUrl,
+            programIdOverride: this.config.programIdOverride,
+            prioritizationFee: this.config.computeUnitPrice,
+            fastConfirm: this.config.fastConfirm,
+          });
+        } catch (err) {
+          getLogger().warn('startup', `pre-warm failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    this.installSignalHandlers();
+    this.installLineHandler();
+    this.rl.prompt();
+
+    await new Promise<void>((resolve) => this.rl.once('close', () => resolve()));
+  }
+
+  private resolveProgramId(): string {
+    if (this.config.programIdOverride) return this.config.programIdOverride;
+    try {
+      const cluster = this.config.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+      const p = MagicSDK_PoolConfig.fromIdsByName(this.config.poolName, cluster);
+      return new PublicKey(p.programId).toBase58();
+    } catch {
+      return '—';
+    }
+  }
+
+  private installSignalHandlers(): void {
+    const cleanShutdown = (signal: string): void => {
+      process.stdout.write(`\n${c.muted(`received ${signal}, shutting down…`)}\n`);
+      this.shutdown().finally(() => process.exit(0));
+    };
+    process.once('SIGINT', () => cleanShutdown('SIGINT'));
+    process.once('SIGTERM', () => cleanShutdown('SIGTERM'));
+  }
+
+  private installLineHandler(): void {
+    this.rl.on('line', async (raw) => {
+      if (this.processing) {
+        // Buffered input is dropped silently while a command runs to avoid races.
+        return;
+      }
+      const line = raw.trim();
+      if (line.length === 0) {
+        this.rl.prompt();
+        return;
+      }
+      this.processing = true;
+      try {
+        await this.handle(line);
+      } catch (err) {
+        process.stdout.write(`${chalk.red('error: ')}${err instanceof Error ? err.message : String(err)}\n`);
+      } finally {
+        this.processing = false;
+        this.rl.prompt();
+      }
+    });
+  }
+
+  /** Route a single command line. */
+  private async handle(line: string): Promise<void> {
+    const lower = line.toLowerCase();
+    if (lower === 'help' || lower === '?') {
+      process.stdout.write(renderHelp(this.engine));
+      return;
+    }
+    if (lower === 'exit' || lower === 'quit') {
+      this.rl.close();
+      return;
+    }
+    if (lower === 'clear') {
+      process.stdout.write('\x1b[2J\x1b[H');
+      return;
+    }
+
+    // Bump the wallet's idle timer on EVERY command so an active session
+    // doesn't get auto-disconnected mid-trade by the 15-min security timeout.
+    if (this.walletManager.isConnected) this.walletManager.resetIdleTimer();
+
+    // `wallet ...` subcommands — manage the active wallet without exiting.
+    if (lower === 'wallet' || lower.startsWith('wallet ')) {
+      await this.handleWalletSubcommand(line);
+      return;
+    }
+
+    // `rpc ...` subcommands — manage L1 RPC endpoints (set/add/remove/test/list).
+    // Changes persist to ~/.magic/config.json so they survive restarts.
+    if (lower === 'rpc' || lower.startsWith('rpc ')) {
+      await this.handleRpcSubcommand(line);
+      return;
+    }
+
+    // Live market monitor — TUI mode owns stdin while it runs.
+    // Verb-only intercept here (NOT in parseCommand) because the TUI needs
+    // direct readline access; routing it through the engine would lose `rl`.
+    if (lower === 'monitor' || lower === 'watch' || lower.startsWith('monitor ') || lower.startsWith('watch ')) {
+      const filter = line.split(/\s+/).slice(1)[0];
+      const { runV2MarketMonitor } = await import('./v2-market-monitor.js');
+      const { buildMagicClient } = await import('../tools/magic-tools.js');
+      const client = buildMagicClient(this.context);
+      await runV2MarketMonitor({ rl: this.rl, client }, filter);
+      return;
+    }
+
+    const parsed = parseCommand(line, this.config);
+    if (!parsed) {
+      process.stdout.write(`${chalk.red('unknown command: ')}${line}\n${c.muted("type 'help' to see commands")}\n`);
+      return;
+    }
+
+    const startedAt = Date.now();
+    let result: ToolResult;
+    try {
+      result = await this.engine.dispatch(parsed.alias, parsed.params, this.context);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stdout.write(`${chalk.red('error: ')}${msg}\n`);
+      return;
+    }
+
+    const elapsed = Date.now() - startedAt;
+    const head = result.success ? '' : chalk.red('error: ');
+    let resultMessage = result.message;
+    // When Zod rejects params, append a one-line usage hint so the user knows
+    // exactly what shape the command wants instead of decoding the raw error.
+    if (!result.success && /Invalid parameters/i.test(result.message)) {
+      const hint = USAGE_HINTS[parsed.alias];
+      if (hint) resultMessage += `\n${c.muted('  usage: ')}${c.teal.bold(hint)}`;
+    }
+    process.stdout.write(`${head}${resultMessage}\n`);
+    process.stdout.write(`${c.muted('  → ')}${latencyPill(elapsed)}\n`);
+
+    // Update session stats for trade-y verbs.
+    if (result.success && (parsed.alias === 'open' || parsed.alias === 'close')) {
+      const data = (result.data ?? {}) as { pnlUsd?: number };
+      recordMagicAction({ type: parsed.alias as 'open' | 'close', pnlUsd: data.pnlUsd });
+      if (result.txSignature) {
+        const market = (parsed.params.market as string | undefined) ?? '?';
+        const sideRaw = (parsed.params.side as string | undefined) ?? 'long';
+        const side: 'long' | 'short' = sideRaw === 'short' ? 'short' : 'long';
+        journalMagicTrade(this.context, parsed.alias as 'open' | 'close', {
+          market,
+          side,
+          txSignature: result.txSignature,
+        });
+      }
+    }
+    void elapsed;
+  }
+
+  /**
+   * `wallet ...` subcommands — mirror the v1 (`flash`) terminal so users can
+   * switch / reconnect / inspect without exiting the CLI:
+   *   wallet                — show current
+   *   wallet status         — same as bare `wallet`
+   *   wallet list           — list saved wallets
+   *   wallet use <name>     — switch to a saved wallet
+   *   wallet connect <path> — load a keypair file (transient, not saved)
+   *   wallet disconnect     — clear the loaded keypair
+   *   wallet tokens         — show wallet token balances (existing)
+   */
+  private async handleWalletSubcommand(line: string): Promise<void> {
+    const parts = line.trim().split(/\s+/);
+    const sub = (parts[1] ?? 'status').toLowerCase();
+    const arg = parts[2];
+
+    const { WalletStore } = await import('../wallet/wallet-store.js');
+    const { tryConnectWallet } = await import('./wallet-flows.js');
+    const { updateLastWallet } = await import('../wallet/session.js');
+    const { shortAddress } = await import('../utils/format.js');
+    const { shutdownMagicClients } = await import('../tools/magic-tools.js');
+    const store = new WalletStore();
+
+    const printStatus = () => {
+      const addr = this.walletManager.address;
+      if (addr) {
+        process.stdout.write(`  ${c.long('●')} ${c.primary('Connected')}  ${c.muted(addr)}\n`);
+      } else {
+        process.stdout.write(`  ${c.short('○')} ${c.muted('No wallet loaded.')} ${c.muted('Run')} ${c.cyan('wallet use <name>')} ${c.muted('or')} ${c.cyan('wallet list')}.\n`);
+      }
+    };
+
+    if (sub === 'status' || sub === '') {
+      printStatus();
+      return;
+    }
+
+    if (sub === 'list') {
+      const wallets = store.listWallets();
+      const def = store.getDefault();
+      if (wallets.length === 0) {
+        process.stdout.write(`  ${c.muted('No saved wallets.')}\n`);
+        return;
+      }
+      for (const name of wallets) {
+        const isCurrent = this.walletManager.address && (() => {
+          try { return store.getAddress(name) === this.walletManager.address; }
+          catch { return false; }
+        })();
+        const marker = isCurrent ? c.long('●') : c.muted('○');
+        const tag = name === def ? c.yellow(' ★ default') : '';
+        try {
+          const addr = store.getAddress(name);
+          process.stdout.write(`  ${marker}  ${c.primary.bold(name)}  ${c.muted(shortAddress(addr))}${tag}\n`);
+        } catch {
+          process.stdout.write(`  ${marker}  ${c.primary.bold(name)}${tag}\n`);
+        }
+      }
+      return;
+    }
+
+    if (sub === 'use') {
+      if (!arg) {
+        process.stdout.write(`  ${c.muted('usage:')} ${c.cyan('wallet use <name>')}\n`);
+        return;
+      }
+      const wallets = store.listWallets();
+      // Case-insensitive lookup — `wallet use abdr` should match `ABDR`.
+      const match = wallets.find((n) => n.toLowerCase() === arg.toLowerCase());
+      if (!match) {
+        const closeMatches = wallets.filter((n) => n.toLowerCase().includes(arg.toLowerCase()));
+        const hint = closeMatches.length > 0
+          ? `Did you mean ${closeMatches.map((n) => c.cyan(n)).join(', ')}?`
+          : `Run ${c.cyan('wallet list')}.`;
+        process.stdout.write(`  ${c.short('✖')} ${c.muted(`No wallet named "${arg}".`)} ${hint}\n`);
+        return;
+      }
+      try {
+        const path = store.getWalletPath(match);
+        const info = tryConnectWallet(this.walletManager, path);
+        if (!info) return;
+        store.setDefault(match);
+        updateLastWallet(match);
+        shutdownMagicClients();
+        process.stdout.write(`  ${c.long('✔')} ${c.primary('Switched to')} ${c.primary.bold(match)}  ${c.muted(shortAddress(info.address))}\n`);
+      } catch (err) {
+        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+      }
+      return;
+    }
+
+    if (sub === 'connect') {
+      if (!arg) {
+        process.stdout.write(`  ${c.muted('usage:')} ${c.cyan('wallet connect <path-to-keypair.json>')}\n`);
+        return;
+      }
+      // If `arg` looks like a bare name (no slash, no .json) and matches a
+      // saved wallet (case-insensitive), redirect to `wallet use`. Saves the
+      // user from getting "file not found" when they meant to switch.
+      const looksLikeName = !arg.includes('/') && !arg.includes('\\') && !arg.endsWith('.json');
+      if (looksLikeName) {
+        const wallets = store.listWallets();
+        const match = wallets.find((n) => n.toLowerCase() === arg.toLowerCase());
+        if (match) {
+          process.stdout.write(`  ${c.muted(`"${arg}" is a saved wallet — using`)} ${c.cyan(`wallet use ${match}`)} ${c.muted('instead.')}\n`);
+          await this.handleWalletSubcommand(`wallet use ${match}`);
+          return;
+        }
+      }
+      const info = tryConnectWallet(this.walletManager, arg);
+      if (!info) return;
+      shutdownMagicClients();
+      process.stdout.write(`  ${c.long('✔')} ${c.primary('Connected')}  ${c.muted(info.address)}\n`);
+      return;
+    }
+
+    if (sub === 'disconnect') {
+      this.walletManager.disconnect();
+      shutdownMagicClients();
+      process.stdout.write(`  ${c.long('✔')} ${c.muted('Wallet disconnected.')}\n`);
+      return;
+    }
+
+    if (sub === 'tokens') {
+      // Reuse the engine's deposit/balance reading via wallet manager directly.
+      try {
+        const { sol, tokens } = await this.walletManager.getTokenBalances();
+        process.stdout.write(`  ${c.muted('SOL')}        ${c.primary(sol.toFixed(4))}\n`);
+        for (const t of tokens) {
+          process.stdout.write(`  ${c.muted(t.symbol.padEnd(10))} ${c.primary(t.amount.toString())}\n`);
+        }
+      } catch (err) {
+        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+      }
+      return;
+    }
+
+    process.stdout.write(`  ${c.muted('unknown:')} ${c.cyan(`wallet ${sub}`)}. ${c.muted('Try')} ${c.cyan('wallet status | list | use <name> | connect <path> | disconnect | tokens')}.\n`);
+  }
+
+  /**
+   * `rpc ...` subcommands — mirror the v1 (`flash`) terminal so users can
+   * inspect / test / change L1 RPC endpoints from inside magic. Changes
+   * persist to `~/.magic/config.json` so they survive restarts.
+   *
+   *   rpc                — show currently active endpoint (alias of `rpc status`)
+   *   rpc status         — same
+   *   rpc list           — list every configured endpoint with latency markers
+   *   rpc test           — measure latency of every configured endpoint
+   *   rpc set <url>      — switch active endpoint (adds if not present, persists)
+   *   rpc add <url>      — append a backup endpoint (persists)
+   *   rpc remove <url>   — remove a backup endpoint (cannot remove active)
+   */
+  private async handleRpcSubcommand(line: string): Promise<void> {
+    const parts = line.trim().split(/\s+/);
+    const sub = (parts[1] ?? 'status').toLowerCase();
+    const arg = parts.slice(2).join(' ').trim();
+
+    const { getRpcManager, maskRpcUrl } = await import('../network/rpc-manager.js');
+    const { saveConfigField, validateRpcUrl } = await import('../config/index.js');
+    const { shutdownMagicClients } = await import('../tools/magic-tools.js');
+    const mgr = getRpcManager();
+    if (!mgr) {
+      process.stdout.write(`  ${c.short('✖')} ${c.muted('RPC manager not initialised.')}\n`);
+      return;
+    }
+
+    if (sub === 'status' || sub === '') {
+      const ep = mgr.activeEndpoint;
+      const ms = await mgr.measureOne(ep.url);
+      const latency = ms < 0 ? c.short('unreachable')
+        : ms < 200 ? c.long(`${ms}ms`)
+        : ms < 600 ? c.warn(`${ms}ms`)
+        : c.short(`${ms}ms`);
+      process.stdout.write(`  ${c.long('●')} ${c.primary.bold(ep.label)}  ${c.muted(maskRpcUrl(ep.url))}  ${latency}\n`);
+      process.stdout.write(`  ${c.muted(`${mgr.totalEndpoints} configured · use \`rpc list\` for details`)}\n`);
+      return;
+    }
+
+    if (sub === 'list') {
+      const eps = mgr.getEndpoints();
+      const active = mgr.activeEndpoint;
+      for (const ep of eps) {
+        const isActive = ep.url === active.url;
+        const dot = isActive ? c.long('●') : c.muted('○');
+        const lat = mgr.getEndpointLatency(ep.url);
+        const latStr = lat > 0 ? c.faint(` (${lat}ms)`) : '';
+        const labelStr = isActive ? c.primary.bold(ep.label) : c.primary(ep.label);
+        process.stdout.write(`  ${dot} ${labelStr}${latStr}\n`);
+        process.stdout.write(`    ${c.faint(maskRpcUrl(ep.url))}\n`);
+      }
+      process.stdout.write(`\n  ${c.muted('rpc set <url>  ·  rpc add <url>  ·  rpc remove <url>  ·  rpc test')}\n`);
+      return;
+    }
+
+    if (sub === 'test') {
+      process.stdout.write(`  ${c.muted('measuring all endpoints…')}\n`);
+      const results = await mgr.measureAll();
+      for (const r of results) {
+        const isActive = r.url === mgr.activeEndpoint.url;
+        const dot = isActive ? c.long('●') : c.muted('○');
+        const ms = r.ms < 0 ? c.short('  ✖ unreachable')
+          : r.ms < 200 ? c.long(`${r.ms}ms`)
+          : r.ms < 600 ? c.warn(`${r.ms}ms`)
+          : c.short(`${r.ms}ms`);
+        process.stdout.write(`  ${dot} ${c.primary(r.label.padEnd(28))} ${ms}\n`);
+        process.stdout.write(`    ${c.faint(maskRpcUrl(r.url))}\n`);
+      }
+      return;
+    }
+
+    if (sub === 'set') {
+      if (!arg) {
+        process.stdout.write(`  ${c.muted('usage:')} ${c.cyan('rpc set <https-url>')}\n`);
+        return;
+      }
+      try {
+        const url = validateRpcUrl(arg, 'rpc set');
+        mgr.addEndpoint(url);
+        const switched = mgr.switchTo(url);
+        // Persist as the new primary.
+        saveConfigField('l1_rpc_url', url);
+        // Update backup list to drop this URL if it was a backup before.
+        const { loadBackupL1Rpcs } = await import('../config/index.js');
+        const backups = loadBackupL1Rpcs().filter((u) => u !== url);
+        saveConfigField('backup_l1_rpc_urls', backups);
+        // Force every cached client to be rebuilt against the new connection.
+        shutdownMagicClients();
+        this.config.l1RpcUrl = url;
+        process.stdout.write(`  ${c.long('✔')} ${c.primary('Primary RPC')}  ${c.muted(maskRpcUrl(url))}\n`);
+        if (!switched) process.stdout.write(`  ${c.muted('(was already active)')}\n`);
+      } catch (err) {
+        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+      }
+      return;
+    }
+
+    if (sub === 'add') {
+      if (!arg) {
+        process.stdout.write(`  ${c.muted('usage:')} ${c.cyan('rpc add <https-url>')}\n`);
+        return;
+      }
+      try {
+        const url = validateRpcUrl(arg, 'rpc add');
+        const added = mgr.addEndpoint(url);
+        if (!added) {
+          process.stdout.write(`  ${c.warn('⚠')} ${c.muted('already configured.')}\n`);
+          return;
+        }
+        const { loadBackupL1Rpcs } = await import('../config/index.js');
+        const backups = loadBackupL1Rpcs();
+        if (!backups.includes(url) && url !== this.config.l1RpcUrl) {
+          backups.push(url);
+          saveConfigField('backup_l1_rpc_urls', backups);
+        }
+        process.stdout.write(`  ${c.long('✔')} ${c.primary('Added')}  ${c.muted(maskRpcUrl(url))}\n`);
+        process.stdout.write(`  ${c.muted(`${mgr.totalEndpoints} endpoints configured`)}\n`);
+      } catch (err) {
+        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+      }
+      return;
+    }
+
+    if (sub === 'remove' || sub === 'rm') {
+      if (!arg) {
+        process.stdout.write(`  ${c.muted('usage:')} ${c.cyan('rpc remove <url>')}\n`);
+        return;
+      }
+      const active = mgr.activeEndpoint;
+      if (active.url === arg) {
+        process.stdout.write(`  ${c.short('✖')} ${c.muted('cannot remove the active endpoint. switch first with `rpc set <url>`.')}\n`);
+        return;
+      }
+      const removed = mgr.removeEndpoint(arg);
+      if (!removed) {
+        process.stdout.write(`  ${c.warn('⚠')} ${c.muted('endpoint not found.')}\n`);
+        return;
+      }
+      const { loadBackupL1Rpcs } = await import('../config/index.js');
+      const backups = loadBackupL1Rpcs().filter((u) => u !== arg);
+      saveConfigField('backup_l1_rpc_urls', backups);
+      process.stdout.write(`  ${c.long('✔')} ${c.primary('Removed')}  ${c.muted(maskRpcUrl(arg))}\n`);
+      process.stdout.write(`  ${c.muted(`${mgr.totalEndpoints} endpoints remaining`)}\n`);
+      return;
+    }
+
+    process.stdout.write(`  ${c.muted('unknown:')} ${c.cyan(`rpc ${sub}`)}. ${c.muted('try')} ${c.cyan('rpc status | list | test | set <url> | add <url> | remove <url>')}\n`);
+  }
+
+  /** Tear down all background timers + cached clients. */
+  async shutdown(): Promise<void> {
+    try { this.rl.close(); } catch { /* ignore */ }
+    try { stopMagicAlerts(); } catch { /* ignore */ }
+    shutdownMagicClients();
+  }
+}
+
+// New `Connection` constructor isn't used here directly but we keep the
+// reference live so tree-shaking doesn't drop it from the SDK warm path.
+void Connection;

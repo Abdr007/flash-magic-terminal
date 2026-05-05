@@ -1,0 +1,343 @@
+/**
+ * Pyth-only price + 24h-change service for the v2 monitor.
+ *
+ * All data comes from Pyth — no CoinGecko, no Flash REST. Two endpoints:
+ *   - Hermes:    https://hermes.pyth.network — current prices (batch)
+ *   - Benchmark: https://benchmarks.pyth.network — historical OHLC (per-symbol)
+ *
+ * Custodies on Magic V2 carry a `pythTicker` like "Crypto.SOL/USD" — we map
+ * those to Hermes feed IDs once at init, then fetch all current prices in a
+ * single HTTP round-trip per refresh.
+ *
+ * The 24h-ago price is fetched via Pyth Benchmark's TradingView shim and
+ * cached for 30 minutes (24h change shifts slowly; refetching every 5s is
+ * wasteful and rate-limit-prone).
+ */
+
+import { setTimeout as wait } from 'timers/promises';
+
+const HERMES = 'https://hermes.pyth.network';
+const BENCHMARKS = 'https://benchmarks.pyth.network';
+const ONE_DAY_S = 86_400;
+const HISTORY_TTL_MS = 30 * 60 * 1_000;
+
+export interface PythPrice {
+  ticker: string;
+  price: number;
+  /** 24h change as a percent. NaN until 24h-ago lookup completes. */
+  priceChange24h: number;
+  /** True if 24h figure is still cold-loading; row will hide change as N/A. */
+  pending24h: boolean;
+  /** Unix-seconds timestamp from Pyth — used to infer market open/closed. */
+  publishTime: number;
+  /** Seconds since the last Pyth publish. Crypto: ~0; equities after-hours: hours. */
+  staleSeconds: number;
+}
+
+interface HermesFeed {
+  id: string;
+  attributes: { symbol?: string; base?: string; quote_currency?: string; asset_type?: string };
+}
+
+interface HermesPriceUpdate {
+  id: string;
+  price: { price: string; expo: number; conf?: string };
+}
+
+interface BenchmarkResponse {
+  s?: string;
+  c?: number[];
+  o?: number[];
+  t?: number[];
+}
+
+export class PythPriceService {
+  /** ticker (e.g. "Crypto.SOL/USD") → 32-byte hex feed id */
+  private feedIdByTicker = new Map<string, string>();
+  private tickerByFeedId = new Map<string, string>();
+  /** ticker → asset class (Crypto/Equity/FX/Metal/Commodities/...) for trading-hours hints. */
+  private assetTypeByTicker = new Map<string, string>();
+  private historyCache = new Map<string, { priceAgo: number; fetchedAt: number }>();
+  /** Per-ticker market open/closed cache for trading-side gating (30s TTL). */
+  private statusCache = new Map<string, { open: boolean; staleSeconds: number; checkedAt: number }>();
+  private static readonly STATUS_TTL_MS = 30_000;
+  private static readonly CLOSED_THRESHOLD_S = 600;
+  private initialised = false;
+  private initPromise: Promise<void> | null = null;
+
+  /**
+   * Compute the current trading session for a ticker, anchored to US Eastern
+   * (Flash V2 uses this same convention — the UI shows "Post-Market Session
+   * Open" for equities at 3am ET, "Market Session" 9:30-4, etc.).
+   *
+   *   crypto         → always 'open'
+   *   us-equity      → 'pre' (4-9:30), 'regular' (9:30-16), 'post' (16-20), 'closed' otherwise
+   *   fx             → 'open' Sun 17:00 → Fri 17:00 ET, else 'closed'
+   *   metal/commodity→ 'open' with a 'break' window 17-18 ET daily
+   *
+   * The label maps to a colored dot + short tag in the monitor.
+   */
+  marketSession(ticker: string): { state: 'regular' | 'pre' | 'post' | 'open' | 'break' | 'closed'; label: string } {
+    const cls = this.assetTypeByTicker.get(ticker)?.toLowerCase()
+      ?? (ticker.startsWith('Crypto.') ? 'crypto'
+        : ticker.startsWith('Equity.') ? 'equity'
+        : ticker.startsWith('FX.') ? 'fx'
+        : ticker.startsWith('Metal.') ? 'metal'
+        : ticker.startsWith('Commodities.') ? 'commodities'
+        : ticker.startsWith('Rates.') ? 'rates'
+        : 'unknown');
+
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false,
+    }).formatToParts(new Date());
+    const tzWeekday = parts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
+    const tzHour = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10);
+    const tzMinute = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10);
+    const dayIdx = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(tzWeekday);
+    const minutesOfDay = tzHour * 60 + tzMinute;
+    const isWeekday = dayIdx >= 1 && dayIdx <= 5;
+
+    if (cls === 'crypto' || cls === 'rates' || cls === 'unknown') {
+      return { state: 'open', label: '24/7' };
+    }
+    if (cls === 'equity') {
+      if (!isWeekday) return { state: 'closed', label: 'Closed' };
+      if (minutesOfDay >= 4 * 60 && minutesOfDay < 9 * 60 + 30) return { state: 'pre', label: 'Pre-Mkt' };
+      if (minutesOfDay >= 9 * 60 + 30 && minutesOfDay < 16 * 60) return { state: 'regular', label: 'Market' };
+      if (minutesOfDay >= 16 * 60 && minutesOfDay < 20 * 60) return { state: 'post', label: 'Post-Mkt' };
+      return { state: 'closed', label: 'Closed' };
+    }
+    if (cls === 'fx') {
+      // Sun 17:00 → Fri 17:00 ET continuous.
+      if (dayIdx === 6) return { state: 'closed', label: 'Closed' }; // Sat
+      if (dayIdx === 0 && minutesOfDay < 17 * 60) return { state: 'closed', label: 'Closed' };
+      if (dayIdx === 5 && minutesOfDay >= 17 * 60) return { state: 'closed', label: 'Closed' };
+      return { state: 'open', label: 'Open' };
+    }
+    if (cls === 'metal' || cls === 'commodities') {
+      // Sun 18:00 → Fri 17:00 ET, 1hr daily break 17-18 ET.
+      if (dayIdx === 6) return { state: 'closed', label: 'Closed' };
+      if (dayIdx === 0 && minutesOfDay < 18 * 60) return { state: 'closed', label: 'Closed' };
+      if (dayIdx === 5 && minutesOfDay >= 17 * 60) return { state: 'closed', label: 'Closed' };
+      // Weekday break 17:00-18:00
+      if (minutesOfDay >= 17 * 60 && minutesOfDay < 18 * 60) return { state: 'break', label: 'Break' };
+      return { state: 'open', label: 'Open' };
+    }
+    return { state: 'open', label: '' };
+  }
+
+  /**
+   * Human-readable trading-hours hint per asset class. Falls back to ticker
+   * prefix if the registry didn't supply asset_type. All times in US Eastern.
+   */
+  marketHoursHint(ticker: string): { hours: string; nextOpen: string } {
+    const cls = this.assetTypeByTicker.get(ticker)?.toLowerCase()
+      ?? (ticker.startsWith('Crypto.') ? 'crypto'
+        : ticker.startsWith('Equity.') ? 'equity'
+        : ticker.startsWith('FX.') ? 'fx'
+        : ticker.startsWith('Metal.') ? 'metal'
+        : ticker.startsWith('Commodities.') ? 'commodities'
+        : ticker.startsWith('Rates.') ? 'rates'
+        : 'unknown');
+
+    const nyParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false,
+    }).formatToParts(new Date());
+    const tzWeekday = nyParts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
+    const tzHour = parseInt(nyParts.find((p) => p.type === 'hour')?.value ?? '0', 10);
+    const tzMinute = parseInt(nyParts.find((p) => p.type === 'minute')?.value ?? '0', 10);
+
+    const dayIdx = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(tzWeekday);
+    const fmtDay = (i: number) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][((i % 7) + 7) % 7];
+
+    const nextWeekday930 = (): string => {
+      let d = (dayIdx === 0 || dayIdx === 6) ? (dayIdx === 6 ? 1 : 0)
+        : (tzHour < 9 || (tzHour === 9 && tzMinute < 30)) ? 0
+        : 1; // tomorrow
+      let target = (dayIdx + d) % 7;
+      while (target === 0 || target === 6) target = (target + 1) % 7;
+      const label = (target === (dayIdx + 1) % 7) ? 'tomorrow' : fmtDay(target);
+      return `${label} 9:30am ET`;
+    };
+    const nextSunday17 = (): string => {
+      const daysToSun = dayIdx === 0 ? (tzHour < 17 ? 0 : 7) : 7 - dayIdx;
+      return daysToSun === 0 ? 'tonight 5:00pm ET' : daysToSun === 1 ? 'tomorrow 5:00pm ET' : `${fmtDay(0)} 5:00pm ET`;
+    };
+
+    switch (cls) {
+      case 'crypto':
+        return { hours: 'crypto trades 24/7', nextOpen: 'should already be open — check connectivity' };
+      case 'equity':
+        return { hours: 'US equities trade Mon-Fri 9:30am-4:00pm ET', nextOpen: `next open: ${nextWeekday930()}` };
+      case 'fx':
+        return { hours: 'FX trades Sun 5pm - Fri 5pm ET', nextOpen: `next open: ${nextSunday17()}` };
+      case 'metal':
+        return { hours: 'metals trade Sun 6pm - Fri 5pm ET (1hr daily break ~5-6pm)', nextOpen: `next open: ${nextSunday17()}` };
+      case 'commodities':
+        return { hours: 'commodities trade Sun 6pm - Fri 5pm ET (varies by contract)', nextOpen: `next open: ${nextSunday17()}` };
+      default:
+        return { hours: '', nextOpen: '' };
+    }
+  }
+
+  /**
+   * Returns whether `ticker` is currently tradable, inferred from the staleness
+   * of its latest Pyth publish. Cached for 30s. ~80ms cold, 0ms warm.
+   * Fails open on error (don't block trades because our check is broken).
+   */
+  async isMarketOpen(ticker: string): Promise<{ open: boolean; staleSeconds: number }> {
+    const cached = this.statusCache.get(ticker);
+    if (cached && Date.now() - cached.checkedAt < PythPriceService.STATUS_TTL_MS) {
+      return { open: cached.open, staleSeconds: cached.staleSeconds };
+    }
+    if (!this.initialised) {
+      try { await this.init(); } catch { return { open: true, staleSeconds: -1 }; }
+    }
+    const id = this.feedIdByTicker.get(ticker);
+    if (!id) return { open: true, staleSeconds: -1 };
+    try {
+      const res = await fetch(`${HERMES}/v2/updates/price/latest?ids[]=${id}`);
+      if (!res.ok) return { open: true, staleSeconds: -1 };
+      const payload = (await res.json()) as { parsed?: Array<{ price: { publish_time?: number } }> };
+      const pt = payload.parsed?.[0]?.price?.publish_time ?? 0;
+      const nowSec = Math.floor(Date.now() / 1_000);
+      const staleSeconds = pt > 0 ? Math.max(0, nowSec - pt) : -1;
+      const open = staleSeconds < 0 ? true : staleSeconds <= PythPriceService.CLOSED_THRESHOLD_S;
+      this.statusCache.set(ticker, { open, staleSeconds, checkedAt: Date.now() });
+      return { open, staleSeconds };
+    } catch {
+      return { open: true, staleSeconds: -1 };
+    }
+  }
+
+  /** One-shot init: pulls the Hermes feed registry and indexes by symbol. */
+  async init(): Promise<void> {
+    if (this.initialised) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      try {
+        const res = await fetch(`${HERMES}/v2/price_feeds`);
+        if (!res.ok) throw new Error(`feed registry: ${res.status}`);
+        const feeds = (await res.json()) as HermesFeed[];
+        for (const f of feeds) {
+          const sym = f.attributes?.symbol;
+          if (sym && f.id) {
+            this.feedIdByTicker.set(sym, f.id);
+            this.tickerByFeedId.set(f.id, sym);
+            if (f.attributes?.asset_type) this.assetTypeByTicker.set(sym, f.attributes.asset_type);
+          }
+        }
+        this.initialised = true;
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+    return this.initPromise;
+  }
+
+  /**
+   * Batch-fetch current prices + publish times for the given tickers via
+   * Hermes `/v2/updates/price/latest`. Returns a Map keyed by ticker.
+   * Tickers without a feed id are silently skipped.
+   */
+  async getCurrentPrices(tickers: string[]): Promise<Map<string, { price: number; publishTime: number }>> {
+    if (!this.initialised) await this.init();
+    const ids = tickers
+      .map((t) => this.feedIdByTicker.get(t))
+      .filter((id): id is string => !!id);
+    if (ids.length === 0) return new Map();
+
+    const url = `${HERMES}/v2/updates/price/latest?` + ids.map((id) => `ids[]=${id}`).join('&');
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`hermes prices: ${res.status}`);
+    const payload = (await res.json()) as { parsed?: Array<{ id: string; price: HermesPriceUpdate['price'] & { publish_time?: number } }> };
+
+    const out = new Map<string, { price: number; publishTime: number }>();
+    for (const p of payload.parsed ?? []) {
+      const ticker = this.tickerByFeedId.get(p.id) ?? this.tickerByFeedId.get(`0x${p.id}`);
+      if (!ticker) continue;
+      const expo = p.price.expo;
+      const raw = Number(p.price.price);
+      if (!Number.isFinite(raw)) continue;
+      const px = raw * Math.pow(10, expo);
+      if (Number.isFinite(px) && px > 0) {
+        out.set(ticker, { price: px, publishTime: p.price.publish_time ?? 0 });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Returns the price ~24h ago for a ticker, or null if Pyth doesn't have
+   * benchmark data for it. Cached for 30 min — 24h change shifts slowly.
+   */
+  async get24hAgoPrice(ticker: string): Promise<number | null> {
+    const cached = this.historyCache.get(ticker);
+    if (cached && Date.now() - cached.fetchedAt < HISTORY_TTL_MS) return cached.priceAgo;
+
+    const now = Math.floor(Date.now() / 1_000);
+    // Window: yesterday's daily candle. We look back 2 days to be safe with TZ
+    // boundaries and pick the most recent candle whose close is older than 24h.
+    const url =
+      `${BENCHMARKS}/v1/shims/tradingview/history?symbol=${encodeURIComponent(ticker)}` +
+      `&resolution=D&from=${now - 2 * ONE_DAY_S}&to=${now}`;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const data = (await res.json()) as BenchmarkResponse;
+      if (data.s !== 'ok' || !data.c?.length) return null;
+      // Pick the close of the candle whose timestamp is closest to but ≤ now-24h.
+      const target = now - ONE_DAY_S;
+      let best = -1;
+      for (let i = 0; i < (data.t?.length ?? 0); i++) {
+        if ((data.t![i] ?? 0) <= target) best = i;
+        else break;
+      }
+      const idx = best >= 0 ? best : 0;
+      const priceAgo = data.c[idx];
+      if (!Number.isFinite(priceAgo) || priceAgo <= 0) return null;
+      this.historyCache.set(ticker, { priceAgo, fetchedAt: Date.now() });
+      return priceAgo;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Convenience: fetch current + 24h-ago for a list of tickers and compute
+   * percent change. The 24h leg is fired in parallel with throttling — Pyth
+   * benchmarks rate-limits aggressive callers.
+   */
+  async getPrices(tickers: string[]): Promise<Map<string, PythPrice>> {
+    const current = await this.getCurrentPrices(tickers);
+    const out = new Map<string, PythPrice>();
+    const nowSec = Math.floor(Date.now() / 1_000);
+    const tasks = tickers.map(async (t, i) => {
+      if (i % 6 === 5) await wait(50);
+      const cur = current.get(t);
+      if (cur === undefined) return;
+      const ago = await this.get24hAgoPrice(t);
+      const pending24h = ago === null;
+      const priceChange24h = pending24h ? NaN : ((cur.price - ago!) / ago!) * 100;
+      const staleSeconds = cur.publishTime > 0 ? Math.max(0, nowSec - cur.publishTime) : -1;
+      out.set(t, {
+        ticker: t,
+        price: cur.price,
+        priceChange24h,
+        pending24h,
+        publishTime: cur.publishTime,
+        staleSeconds,
+      });
+    });
+    await Promise.all(tasks);
+    return out;
+  }
+}
+
+let _pythSvc: PythPriceService | null = null;
+export function getPythService(): PythPriceService {
+  if (!_pythSvc) _pythSvc = new PythPriceService();
+  return _pythSvc;
+}
