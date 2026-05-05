@@ -77,7 +77,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.4",
+    "@eslint/js": "^10.0.1",
     "@types/bn.js": "^5.2.0",
     "@types/figlet": "^1.7.0",
     "@types/node": "^22.13.0",
