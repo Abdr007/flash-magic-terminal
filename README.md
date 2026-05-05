@@ -1,17 +1,10 @@
 <div align="center">
 
-<pre>
-███████╗██╗      █████╗ ███████╗██╗  ██╗    ███╗   ███╗ █████╗  ██████╗ ██╗ ██████╗
-██╔════╝██║     ██╔══██╗██╔════╝██║  ██║    ████╗ ████║██╔══██╗██╔════╝ ██║██╔════╝
-█████╗  ██║     ███████║███████╗███████║    ██╔████╔██║███████║██║  ███╗██║██║
-██╔══╝  ██║     ██╔══██║╚════██║██╔══██║    ██║╚██╔╝██║██╔══██║██║   ██║██║██║
-██║     ███████╗██║  ██║███████║██║  ██║    ██║ ╚═╝ ██║██║  ██║╚██████╔╝██║╚██████╗
-╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝    ╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═╝ ╚═════╝
+# ◆ Flash Magic Terminal
 
-                ◆  T E R M I N A L  ◆   v0.1 · mainnet-beta
-</pre>
+#### Sub-second perpetuals trading on Solana — straight from your terminal.
 
-### `>>` SUB-SECOND PERPETUALS · ON-CHAIN · ZERO-LATENCY-FEEL `<<`
+<sub>v0.1 · mainnet-beta</sub>
 
 A Bloomberg-grade trading terminal for **[Flash Magic Trade](https://beta.flash.trade)** running on **MagicBlock's ephemeral rollups**. Trades commit on the ER in **~200 ms**, settle to Solana L1 in the background. Natural-language commands. Atomic reverse. Inline TP/SL. Live Pyth + on-chain OI monitor. All in your terminal.
 
