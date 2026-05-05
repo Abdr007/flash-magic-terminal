@@ -284,6 +284,18 @@ export async function handleWalletCreateFlow(
   const savePath = rawSavePath || defaultPath;
   const expandedPath = savePath.startsWith('~') ? join(homedir(), savePath.slice(1)) : resolve(savePath);
 
+  // Pre-validate: never write a freshly-generated keypair outside the home
+  // directory. Without this check a user could type `/tmp/leak.json` and
+  // we'd write the secret to a world-accessible directory before the
+  // post-write `store.registerWallet()` would reject the path.
+  const { isPathInsideHome } = await import('../wallet/wallet-store.js');
+  const inside = isPathInsideHome(expandedPath);
+  if (!inside.ok) {
+    console.log(chalk.red(`  ${inside.reason}`));
+    console.log(chalk.dim(`  Suggested: ${defaultPath}`));
+    return null;
+  }
+
   try {
     const { Keypair } = await import('@solana/web3.js');
     const { writeFileSync, mkdirSync } = await import('fs');

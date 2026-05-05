@@ -32,6 +32,25 @@ interface WalletRegistry {
   defaultWallet?: string;
 }
 
+/**
+ * Resolve a user-supplied path (~ expansion, normalisation) and check whether
+ * it would land inside the user's home directory. Does NOT require the file
+ * to exist — callable BEFORE writing a new wallet to validate the target.
+ *
+ * Symlink escapes can only be detected once the file exists; callers that
+ * also want symlink-safety should call `validateWalletPath` after the file
+ * is created. This helper is the pre-write gate.
+ */
+export function isPathInsideHome(filePath: string): { ok: boolean; resolved: string; reason?: string } {
+  const home = homedir();
+  const homePrefix = home.endsWith('/') ? home : home + '/';
+  const resolved = filePath.startsWith('~') ? join(home, filePath.slice(1)) : join(filePath);
+  if (resolved !== home && !resolved.startsWith(homePrefix)) {
+    return { ok: false, resolved, reason: `Path must be inside your home directory (${home}).` };
+  }
+  return { ok: true, resolved };
+}
+
 /** Ensure ~/.flash/ exists with safe permissions. */
 function ensureDir(): void {
   if (!existsSync(FLASH_DIR)) {

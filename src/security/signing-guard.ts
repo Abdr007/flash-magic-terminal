@@ -121,9 +121,14 @@ export class SigningGuard {
   /**
    * Reserve a slot in the rate-limit window atomically. Closes the TOCTOU gap
    * during the long ER confirmation window so concurrent trades can't bypass.
+   *
+   * Uses `performance.now()` — a monotonic clock that's immune to system-time
+   * jumps (NTP corrections, manual clock changes). With Date.now(), a
+   * backward time jump could trick `elapsed > minDelay` into firing early,
+   * effectively bypassing the rate limit.
    */
   checkRateLimit(): TradeLimitCheck {
-    const now = Date.now();
+    const now = performance.now();
 
     if (this.config.minDelayBetweenTradesMs > 0 && this.lastSigningTime > 0) {
       const elapsed = now - this.lastSigningTime;
@@ -169,7 +174,7 @@ export class SigningGuard {
   async waitForRateLimit(): Promise<void> {
     if (this.config.minDelayBetweenTradesMs <= 0) return;
     if (this.lastSigningTime === 0) return;
-    const elapsed = Date.now() - this.lastSigningTime;
+    const elapsed = performance.now() - this.lastSigningTime;
     const waitMs = this.config.minDelayBetweenTradesMs - elapsed;
     if (waitMs > 0) {
       await new Promise((r) => setTimeout(r, Math.min(waitMs, this.config.minDelayBetweenTradesMs)));
@@ -177,7 +182,7 @@ export class SigningGuard {
   }
 
   recordSigning(): void {
-    const now = Date.now();
+    const now = performance.now();
     this.lastSigningTime = now;
     const twoMinutesAgo = now - 120_000;
     this.signingTimestamps = this.signingTimestamps.filter((t) => t > twoMinutesAgo);

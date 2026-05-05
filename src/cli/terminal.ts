@@ -712,7 +712,22 @@ export class MagicTerminal {
       process.stdout.write(`\n${c.muted(`received ${signal}, shutting down…`)}\n`);
       this.shutdown().finally(() => process.exit(0));
     };
-    process.once('SIGINT', () => cleanShutdown('SIGINT'));
+    // SIGINT during a trade: a single Ctrl-C used to force-exit, leaving the
+    // user with no visibility into whether their already-submitted trade
+    // landed. Now: if processing, warn once and require a second Ctrl-C
+    // within 3 s to force exit. Quiescent state still exits on first press.
+    let lastSigintAt = 0;
+    process.on('SIGINT', () => {
+      const now = Date.now();
+      if (this.processing && now - lastSigintAt > 3_000) {
+        lastSigintAt = now;
+        process.stdout.write(
+          `\n  ${c.warn('⚠')} ${c.muted('trade in flight — press Ctrl-C again within 3 s to force exit')}\n`,
+        );
+        return;
+      }
+      cleanShutdown('SIGINT');
+    });
     process.once('SIGTERM', () => cleanShutdown('SIGTERM'));
   }
 

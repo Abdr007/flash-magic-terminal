@@ -1225,7 +1225,18 @@ export const magicReverse: ToolDefinition = {
         };
       }
       collateral ??= existing.collateralUsd;
-      leverage ??= existing.sizeUsd / existing.collateralUsd;
+      // Guard against div-by-zero. A position with collateralUsd=0 means the
+      // on-chain state is corrupt or the position has already been fully
+      // liquidated. Either way we can't derive leverage from it.
+      if (leverage === undefined) {
+        if (!Number.isFinite(existing.collateralUsd) || existing.collateralUsd <= 0) {
+          return {
+            success: false,
+            message: `Cannot infer leverage for ${target} ${params.side}: existing position has zero or invalid collateral. Pass leverage explicitly.`,
+          };
+        }
+        leverage = existing.sizeUsd / existing.collateralUsd;
+      }
     }
 
     const result = await client.reversePositionAtomic(
@@ -1535,7 +1546,7 @@ export const magicOrders: ToolDefinition = {
       };
     }
 
-    items.sort((a, b) => a.market.localeCompare(b.market) || a.kind.localeCompare(b.kind) || a.orderId - a.orderId);
+    items.sort((a, b) => a.market.localeCompare(b.market) || a.kind.localeCompare(b.kind) || a.orderId - b.orderId);
     // Cache the GLOBAL-display order so `cancel <N>` resolves N to the right item.
     lastListedOrders = items.map((o) => ({ market: o.market, side: o.side, kind: o.kind, price: o.price, size: o.size, orderId: o.orderId }));
 
