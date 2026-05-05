@@ -1418,8 +1418,12 @@ export class MagicTradeClient {
   }
 
   async depositDirect(tokenMint: PublicKey, amountRaw: bigint): Promise<string> {
-    const result = await this.sdk.depositDirect(tokenMint, new BN(amountRaw.toString()));
-    return this.sendL1Ixs(result.instructions, result.additionalSigners, 'magic.depositDirect');
+    try {
+      const result = await this.sdk.depositDirect(tokenMint, new BN(amountRaw.toString()));
+      return await this.sendL1Ixs(result.instructions, result.additionalSigners, 'magic.depositDirect');
+    } catch (err) {
+      throw new Error(mapSdkError(err, 'deposit'));
+    }
   }
 
   /**
@@ -1450,17 +1454,21 @@ export class MagicTradeClient {
    * Returns the ER signature (the one that actually drains the balance).
    */
   async settleCustody(custodySymbol: string): Promise<string> {
-    // Step 1 — L1: create the settlementReceipt + commit ER state
-    const validatorKey = await this.fetchClosestValidatorKey().catch(() => this.wallet.publicKey);
-    const requestResult = await this.sdk.requestCustodySettlementWithAction(custodySymbol, this.poolConfig, {
-      commitFrequency: 300,
-      validatorKey,
-    });
-    await this.sendL1Ixs(requestResult.instructions, requestResult.additionalSigners, `magic.settleRequest.${custodySymbol}`);
+    try {
+      // Step 1 — L1: create the settlementReceipt + commit ER state
+      const validatorKey = await this.fetchClosestValidatorKey().catch(() => this.wallet.publicKey);
+      const requestResult = await this.sdk.requestCustodySettlementWithAction(custodySymbol, this.poolConfig, {
+        commitFrequency: 300,
+        validatorKey,
+      });
+      await this.sendL1Ixs(requestResult.instructions, requestResult.additionalSigners, `magic.settleRequest.${custodySymbol}`);
 
-    // Step 2 — ER: process the receipt, drain the basket
-    const processResult = await this.sdk.processCustodySettlementEr(custodySymbol, this.poolConfig);
-    return this.sendErIxs(processResult.instructions, processResult.additionalSigners, `magic.settleProcess.${custodySymbol}`);
+      // Step 2 — ER: process the receipt, drain the basket
+      const processResult = await this.sdk.processCustodySettlementEr(custodySymbol, this.poolConfig);
+      return await this.sendErIxs(processResult.instructions, processResult.additionalSigners, `magic.settleProcess.${custodySymbol}`);
+    } catch (err) {
+      throw new Error(mapSdkError(err, 'settle'));
+    }
   }
 
   /**
@@ -1565,9 +1573,16 @@ export class MagicTradeClient {
       // consumed by an earlier manual `settle`. Retry without bundling.
       if (/Custom":\s*3012|AccountNotInitialized|already been processed/i.test(msg)) {
         log.info('magic-client', 'withdraw: bundled-settle retry → unbundled');
-        return await tryWithdraw(false);
+        try {
+          return await tryWithdraw(false);
+        } catch (err2) {
+          // Final retry failed — surface the friendly hint instead of the raw
+          // SDK error. Critical for 3007 (basket delegated to ER) which can
+          // only resolve protocol-side, and the user otherwise sees gibberish.
+          throw new Error(mapSdkError(err2, 'withdraw'));
+        }
       }
-      throw err;
+      throw new Error(mapSdkError(err, 'withdraw'));
     }
   }
 

@@ -28,7 +28,15 @@ const ANCHOR_ERRORS: Record<number, { name: string; hint?: string }> = {
       'On-chain account not initialized. Run `setup` to create your basket + user-deposit-ledger, ' +
       'then `deposit USDC <amount>` to fund the vault before trading.',
   },
-  3007: { name: 'AccountOwnedByWrongProgram' },
+  3007: {
+    name: 'AccountOwnedByWrongProgram',
+    hint:
+      'A custody/basket account is currently delegated to MagicBlock ER (owned by ' +
+      'DELeGGvXpWV2fqJUhqcF5ZSYMS4JTLjteaAMARRSaeSh) and cannot be settled on L1 right now. ' +
+      'This typically resolves on its own within a few minutes — try again. If it persists ' +
+      'across multiple sessions, the pool needs the protocol authority to commit and undelegate ' +
+      'the custody on L1 (a user-side action cannot resolve this).',
+  },
   6000: { name: 'CustomError' },
 };
 
