@@ -1476,9 +1476,19 @@ export const magicCloseAll: ToolDefinition = {
         }),
       };
     }
+    // Sleep until the signing-guard's min-delay window has cleared before
+    // each close. Without this, the 2nd / 3rd / Nth close would slam into
+    // the 1s rate limit and fail siblings — forcing the user to retype
+    // `close all` over and over. waitForRateLimit is what the SDK uses
+    // internally for composite operations like reverse for exactly this
+    // reason.
+    const { getSigningGuard } = await import('../security/signing-guard.js');
+    const guard = getSigningGuard();
+
     const results: { market: string; side: string; ok: boolean; sig?: string; reason?: string }[] = [];
     for (const p of positions) {
       try {
+        await guard.waitForRateLimit();
         const r = await client.closePosition(p.market, p.side as TradeSide);
         results.push({ market: p.market, side: p.side, ok: true, sig: r.txSignature });
       } catch (err) {

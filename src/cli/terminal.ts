@@ -175,7 +175,7 @@ const VERB_ALIASES: Record<string, string> = {
   vault: 'vault', settle: 'settle', faucet: 'faucet',
   account: 'account', acc: 'account',
   price: 'price',
-  open: 'open', close: 'close', reverse: 'reverse', increase: 'increase',
+  open: 'open', o: 'open', close: 'close', reverse: 'reverse', increase: 'increase',
   'partial-close': 'partial-close', partial: 'partial-close',
   'add-collateral': 'add-collateral', add: 'add-collateral',
   'remove-collateral': 'remove-collateral', remove: 'remove-collateral',
