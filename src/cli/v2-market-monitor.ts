@@ -402,12 +402,12 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : mMs <= 1500 ? chalk.yellow(`Mkts ${mMs}ms`)
         : chalk.red(`Mkts ${mMs}ms ⚠`);
 
-    const renderStr = c.faint(`Render ${telemetry.renderTimeMs}ms`);
-    const sourceStr = c.faint('Pyth · ER');
-
+    // Telemetry: RPC · Oracle · Mkts · Slot. Render time and the "Pyth · ER"
+    // source label are dropped — neither is actionable, and removing them
+    // gives the line space to breathe.
     const telemetryLine =
-      `  ${rpcStr}  ${c.faint('|')}  ${oracleStr}  ${c.faint('|')}  ${mktsStr}  ` +
-      `${c.faint('|')}  ${slotStr}  ${c.faint('|')}  ${renderStr}  ${c.faint('|')}  ${sourceStr}`;
+      `  ${rpcStr}  ${c.faint('·')}  ${oracleStr}  ${c.faint('·')}  ${mktsStr}  ` +
+      `${c.faint('·')}  ${slotStr}`;
 
     const CHROME_LINES = 7;
     const maxMarketRows = Math.max(5, termHeight - CHROME_LINES);
@@ -427,18 +427,19 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       c.muted('Session'.padStart(11)),
     ].join('');
 
-    // Right-anchored header detail (rows count + clock + key hint). We don't
-    // know the live terminal width inside this string composition, so we just
-    // separate with bullets and let the line wrap if the user is in a tiny
-    // window — alignment is preserved in the data table either way.
+    // One title row carries the brand on the left and the live meta (date,
+    // time, market count) on the right. The "press q to exit" hint is dropped
+    // — it's standard TUI affordance and we'd rather give the table room.
     const headerRight =
-      `${c.muted(`${rows.length} markets`)}  ${c.faint('·')}  ${c.muted(now)}  ` +
-      `${c.faint('·')}  ${c.faint('press')} ${chalk.bold('q')} ${c.faint('to exit')}`;
+      `${c.muted(`${rows.length} markets`)}  ${c.faint('·')}  ${c.muted(now)}`;
 
+    // Single rule under the column header — fewer dividers, more breathing
+    // room. The data block is delimited by the muted column-header row above
+    // and a blank line / footer below; no top rule needed.
     const lines: string[] = [
-      `  ${c.teal.bold('FLASH MAGIC')} ${c.faint('—')} ${c.teal.bold('MARKET MONITOR')}    ${headerRight}`,
+      `  ${c.teal.bold('Flash Magic')}  ${c.faint('·')}  ${c.teal('Market Monitor')}    ${headerRight}`,
       telemetryLine,
-      `  ${c.faint('─'.repeat(95))}`,
+      '',
       hdr,
       `  ${c.faint('─'.repeat(95))}`,
     ];
@@ -531,8 +532,11 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       `${c.muted('Σ OI')} ${formatUsd(totalOi)}  ${c.faint('·')}  ` +
       `${c.muted('Σ 24h vol')} ${formatUsd(totalVol)}`;
 
-    lines.push(`  ${c.faint('─'.repeat(95))}`);
-    lines.push(`  ${sessParts}    ${c.faint('|')}    ${totalsLine}`);
+    // Footer is a single line — totals on the left, session distribution on
+    // the right. The leading blank line provides visual separation in lieu of
+    // a horizontal rule (one fewer divider, more breathing room).
+    lines.push('');
+    lines.push(`  ${totalsLine}    ${c.faint('·')}    ${sessParts}`);
 
     return lines;
   };
