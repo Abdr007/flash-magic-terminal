@@ -1565,20 +1565,46 @@ export class MagicTradeClient {
       return { requestSig, settleSig };
     };
 
+    // The withdraw flow is finicky:
+    //   - Bundled custody-settle (the optional second ix in execute) can fail
+    //     with 3012 if the receipt is already drained, EVEN THOUGH the actual
+    //     token-transferring ix in the same tx already landed.
+    //   - When that happens and we retry, Solana returns "already been
+    //     processed" because the first tx is on-chain. That's a SUCCESS, not
+    //     a fresh 3012 — but the previous code misclassified it and emitted
+    //     the misleading AccountNotInitialized hint to the user.
+    //
+    // Fix: classify "already been processed" as success at every retry boundary
+    // and only treat a *fresh* 3012 as the bundled-settle-retry trigger.
+    const isAlreadyProcessed = (msg: string): boolean => /already been processed/i.test(msg);
+    const isFresh3012 = (msg: string): boolean =>
+      !isAlreadyProcessed(msg) && /Custom":\s*3012|AccountNotInitialized/i.test(msg);
+
     try {
       return await tryWithdraw(true);
     } catch (err) {
       const msg = (err as { message?: string }).message ?? String(err);
-      // AccountNotInitialized = the bundled settlement receipt was already
-      // consumed by an earlier manual `settle`. Retry without bundling.
-      if (/Custom":\s*3012|AccountNotInitialized|already been processed/i.test(msg)) {
+
+      // First-try landed already — funds are out, signatures are gone with
+      // the network round-trip. Report success with placeholder sigs so the
+      // user gets the success card instead of an error.
+      if (isAlreadyProcessed(msg)) {
+        log.info('magic-client', 'withdraw: tx already on-chain — treating as success');
+        return { requestSig: 'already-landed', settleSig: 'already-landed' };
+      }
+
+      // Bundled-settle expected a receipt that doesn't exist — retry without
+      // bundling so the actual withdraw ix runs without the optional settle.
+      if (isFresh3012(msg)) {
         log.info('magic-client', 'withdraw: bundled-settle retry → unbundled');
         try {
           return await tryWithdraw(false);
         } catch (err2) {
-          // Final retry failed — surface the friendly hint instead of the raw
-          // SDK error. Critical for 3007 (basket delegated to ER) which can
-          // only resolve protocol-side, and the user otherwise sees gibberish.
+          const msg2 = (err2 as { message?: string }).message ?? String(err2);
+          if (isAlreadyProcessed(msg2)) {
+            log.info('magic-client', 'withdraw: retry says already-processed — first attempt landed');
+            return { requestSig: 'already-landed', settleSig: 'already-landed' };
+          }
           throw new Error(mapSdkError(err2, 'withdraw'));
         }
       }

@@ -823,6 +823,16 @@ export const magicWithdraw: ToolDefinition = {
 
     const amountRaw = BigInt(Math.floor(amountHuman * 10 ** decimals));
     const result = await client.withdraw(mintPk, amountRaw);
+    // The retry path returns 'already-landed' as a sentinel when the first
+    // attempt's tx was already on-chain (Solana 'already been processed').
+    // In that case we don't have explorer URLs — render a softer success.
+    const alreadyLanded = result.requestSig === 'already-landed' || result.settleSig === 'already-landed';
+    const sigLines = alreadyLanded
+      ? [`  ${c.muted('note')}        first-attempt tx already on-chain — funds in your wallet`]
+      : [
+          `  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`,
+          `  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`,
+        ];
     return {
       success: true,
       message: [
@@ -832,11 +842,10 @@ export const magicWithdraw: ToolDefinition = {
         `  Token:             ${chalk.cyan(symbol)}`,
         `  Amount:            ${amountHuman} ${symbol}`,
         `  Mint:              ${mintPk.toBase58()}`,
-        `  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`,
-        `  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`,
+        ...sigLines,
         '',
       ].join('\n'),
-      txSignature: result.settleSig,
+      txSignature: alreadyLanded ? '' : result.settleSig,
     };
   },
 };
