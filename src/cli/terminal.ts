@@ -661,6 +661,28 @@ export class MagicTerminal {
           } catch (err) {
             getLogger().warn('startup', `reconcile init failed: ${err instanceof Error ? err.message : String(err)}`);
           }
+
+          // Spin up the in-process volume indexer so V2-only markets that
+          // fstats doesn't track (MON, SUI, AMZN, …) accumulate per-symbol
+          // 24 h volume from ER program logs. Fire-and-forget — the monitor
+          // reads from `getVolumeIndexer()` and renders '—' until a market
+          // sees its first event.
+          try {
+            const sdkAny = (warmed as unknown as {
+              sdk: { program: import('@coral-xyz/anchor').Program; erConnection: import('@solana/web3.js').Connection };
+              poolConfig: import('@flash_trade/magic-trade-client').PoolConfig;
+            });
+            if (sdkAny.sdk.program && sdkAny.sdk.erConnection) {
+              const { VolumeIndexer, setVolumeIndexer } = await import('../data/volume-indexer.js');
+              const indexer = new VolumeIndexer(sdkAny.sdk.erConnection, sdkAny.sdk.program, sdkAny.poolConfig);
+              setVolumeIndexer(indexer);
+              indexer.start().catch((err: Error) =>
+                getLogger().debug('volume-indexer', `start failed: ${err.message}`),
+              );
+            }
+          } catch (err) {
+            getLogger().warn('startup', `volume indexer init failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
         } catch (err) {
           getLogger().warn('startup', `pre-warm failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1103,6 +1125,7 @@ export class MagicTerminal {
     try { stopMagicAlerts(); } catch { /* ignore */ }
     try { (await import('../network/rpc-manager.js')).getRpcManager()?.stopHealthMonitor(); } catch { /* ignore */ }
     try { (await import('../core/state-reconciliation.js')).getReconciler()?.stop(); } catch { /* ignore */ }
+    try { await (await import('../data/volume-indexer.js')).getVolumeIndexer()?.stop(); } catch { /* ignore */ }
     shutdownMagicClients();
   }
 }

@@ -395,6 +395,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       c.muted('Open Interest'.padStart(16)),
       c.muted('24h Volume'.padStart(14)),
       c.muted('Long / Short'.padStart(14)),
+      c.muted('Session'.padStart(11)),
     ].join('');
 
     const lines: string[] = [
@@ -402,9 +403,9 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       `   ${c.faint('·')}  ${c.muted(`${rows.length} markets`)}`,
       telemetryLine,
       c.faint(`  ${now}  |  Press ${chalk.bold('q')} to exit`),
-      `  ${c.faint('─'.repeat(72))}`,
+      `  ${c.faint('─'.repeat(85))}`,
       hdr,
-      `  ${c.faint('─'.repeat(72))}`,
+      `  ${c.faint('─'.repeat(85))}`,
     ];
 
     for (const r of visibleRows) {
@@ -448,7 +449,13 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         r.longPct > 60 ? c.long(ratio)
           : r.shortPct > 60 ? c.short(ratio)
           : c.faint(ratio);
-      lines.push(`${sym}${coloredPrice}${change}${oiStr}${volStr}${ratioColored}`);
+      const sessRaw = (r.sessionLabel || (r.sessionState === 'closed' ? 'Closed' : 'Open')).padStart(11);
+      const sessStr =
+        r.sessionState === 'closed' ? c.short(sessRaw)
+          : r.sessionState === 'break' ? c.warn(sessRaw)
+          : r.sessionState === 'pre' || r.sessionState === 'post' ? c.cyan(sessRaw)
+          : c.long(sessRaw);
+      lines.push(`${sym}${coloredPrice}${change}${oiStr}${volStr}${ratioColored}${sessStr}`);
     }
 
     if (visibleRows.length === 0) lines.push(c.faint('  No active markets found.'));
@@ -464,7 +471,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       postCount > 0 ? `${c.cyan('◑')} ${c.faint(`Post (${postCount})`)}` : '',
       closedCount > 0 ? `${c.faint('○')} ${c.faint(`Closed (${closedCount})`)}` : '',
     ].filter(Boolean).join('   ');
-    lines.push(`  ${c.faint('─'.repeat(72))}`);
+    lines.push(`  ${c.faint('─'.repeat(85))}`);
     lines.push(`  ${legendParts}   ${c.faint('·')}   ${c.faint('Pyth + ER · all tradable 24/7')}`);
 
     return lines;
