@@ -123,10 +123,12 @@ export class WalletStore {
       throw new Error('Wallet path resolves outside home directory (symlink?).');
     }
 
-    // File size check
+    // File size check — match walletManager.loadFromFile (384 bytes is plenty
+    // for a 64-byte keypair JSON encoded as a numeric array, even with
+    // whitespace and a trailing newline).
     const stats = statSync(realPath);
-    if (stats.size > 1024) {
-      throw new Error(`File too large (${stats.size} bytes). Expected a keypair JSON (<1KB).`);
+    if (stats.size > 384) {
+      throw new Error(`File too large (${stats.size} bytes). Expected a keypair JSON (~129 bytes).`);
     }
 
     // Symlink check (lstat to detect symlinks)

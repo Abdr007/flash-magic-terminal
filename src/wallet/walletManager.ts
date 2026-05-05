@@ -141,9 +141,13 @@ export class WalletManager {
       throw new Error(`Wallet path resolves outside home directory (symlink?). Real path: ${realPath}`);
     }
 
+    // A real keypair JSON (`[1, 2, …, 64]`) is ~129 bytes. Cap at 384 to
+    // give comfortable headroom for whitespace / older formats while still
+    // rejecting any payload large enough to hide a meaningful surprise.
+    // (Was 1024 — looser than necessary.)
     const fileSize = statSync(realPath).size;
-    if (fileSize > 1024) {
-      throw new Error(`Wallet file too large (${fileSize} bytes). Expected a 64-byte keypair JSON.`);
+    if (fileSize > 384) {
+      throw new Error(`Wallet file too large (${fileSize} bytes). Expected a 64-byte keypair JSON (~129 bytes).`);
     }
 
     let raw: string;

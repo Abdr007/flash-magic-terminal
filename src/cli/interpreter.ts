@@ -34,6 +34,7 @@ let _aliasMap: Map<string, string> | null = null;
 export function configureSymbols(symbols: Iterable<string>, aliases: Iterable<[string, string]>): void {
   _symbolSet = new Set([...symbols].map((s) => s.toUpperCase()));
   _aliasMap = new Map([...aliases].map(([a, s]) => [a.toLowerCase(), s.toUpperCase()]));
+  rebuildAliasRules();
 }
 
 function isKnownMarket(sym: string): boolean {
@@ -65,18 +66,33 @@ export function resolveMarket(input: string): string {
   return collapsed;
 }
 
-function normalizeAssetText(text: string): string {
-  if (!_aliasMap) return text;
-  let out = text;
-  // Multi-word first (longest match), then single-word.
+// Alias regex cache — built once per `configureSymbols` call (which fires at
+// startup and on pool change), reused on every `interpretCommand`. Previously
+// each call rebuilt N RegExps from scratch via `new RegExp(escapeRe(alias))`,
+// which is measurable on the dispatch hot path with ~30 aliases.
+type AliasRule = { re: RegExp; replacement: string };
+let _multiWordRules: AliasRule[] = [];
+let _singleWordRules: AliasRule[] = [];
+
+function rebuildAliasRules(): void {
+  _multiWordRules = [];
+  _singleWordRules = [];
+  if (!_aliasMap) return;
   const multiWord = [..._aliasMap.entries()].filter(([a]) => a.includes(' ')).sort((a, b) => b[0].length - a[0].length);
   for (const [alias, sym] of multiWord) {
-    out = out.replace(new RegExp(escapeRe(alias), 'gi'), sym.toLowerCase());
+    _multiWordRules.push({ re: new RegExp(escapeRe(alias), 'gi'), replacement: sym.toLowerCase() });
   }
   for (const [alias, sym] of _aliasMap.entries()) {
     if (alias.includes(' ')) continue;
-    out = out.replace(new RegExp(`\\b${escapeRe(alias)}\\b`, 'gi'), sym.toLowerCase());
+    _singleWordRules.push({ re: new RegExp(`\\b${escapeRe(alias)}\\b`, 'gi'), replacement: sym.toLowerCase() });
   }
+}
+
+function normalizeAssetText(text: string): string {
+  if (!_aliasMap) return text;
+  let out = text;
+  for (const r of _multiWordRules) out = out.replace(r.re, r.replacement);
+  for (const r of _singleWordRules) out = out.replace(r.re, r.replacement);
   return out;
 }
 function escapeRe(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -496,6 +512,10 @@ export function interpretCommand(rawInput: string, _config?: MagicConfig): Parse
     // `withdraw status` — pre-flight check, no signing.
     if (/^withdraw\s+status$/.test(lower)) {
       return { alias: 'withdraw-status', params: {} };
+    }
+    // `withdraw watch` — background poll for delegation flips.
+    if (/^withdraw\s+watch$/.test(lower)) {
+      return { alias: 'withdraw-watch', params: {} };
     }
   }
   {

@@ -291,7 +291,9 @@ export const magicPortfolio: ToolDefinition = {
     const summaryRows = [
       { label: 'Wallet',      value: `${c.primary(walletShort)}  ${c.muted(portfolio.walletAddress)}` },
       { label: 'Basket',      value: `${c.primary(basketShort)}  ${c.muted(solscanAcct(client.basketPda.toBase58(), client.network))}` },
-      { label: 'Balance',     value: `${c.primary(`${portfolio.balance.toFixed(2)} ${portfolio.balanceLabel}`)}` },
+      // Wallet-side liquid balance — distinguish clearly from basket
+      // Collateral below. Was 'Balance' which read like a basket field.
+      { label: 'In wallet',  value: `${c.primary(`${portfolio.balance.toFixed(2)} ${portfolio.balanceLabel}`)}` },
       { label: 'Collateral',  value: c.primary(formatUsd(portfolio.totalCollateralUsd)) },
       { label: 'Unrealized',  value: portfolio.totalUnrealizedPnl >= 0
         ? c.long(formatUsd(portfolio.totalUnrealizedPnl))
@@ -761,6 +763,88 @@ export const magicWithdrawStatus: ToolDefinition = {
         columns: 1,
       }),
       data: { ready: readyCount, delegated: delegatedCount, unknown: unknownCount },
+    };
+  },
+};
+
+/**
+ * Background watcher: poll withdraw status until any of the user's interesting
+ * custodies (the ones they currently hold a balance in) flips to ready, then
+ * notify the REPL. Runs as a fire-and-forget timer; exits on first ready hit
+ * or after a hard cap. The CLI command `withdraw watch` is a thin shim that
+ * arms this watcher.
+ */
+export const magicWithdrawWatch: ToolDefinition = {
+  name: 'magicWithdrawWatch',
+  description: 'Background-poll withdraw readiness; notify when a delegated custody flips ready.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const wrap = client as unknown as { l1Connection: import('@solana/web3.js').Connection; programId: PublicKey };
+    const flashProgramId = wrap.programId.toBase58();
+
+    const balances = await client.getAvailableBalances().catch(() => new Map());
+    const heldSymbols = new Set<string>();
+    for (const [sym, bal] of balances) {
+      if (bal.deposits > 0 || bal.pendingCredits > 0) heldSymbols.add(sym);
+    }
+    if (heldSymbols.size === 0) {
+      return { success: true, message: c.muted('  no held balances to watch — withdraw is a no-op') };
+    }
+
+    // Start the poll. We poll every 30s, give up after 30 minutes.
+    const POLL_MS = 30_000;
+    const MAX_POLLS = 60;
+    let polls = 0;
+    const watchedKeys = client.poolConfig.custodies
+      .filter((cu) => heldSymbols.has(cu.symbol))
+      .map((cu) => ({ symbol: cu.symbol, key: cu.custodyAccount }));
+
+    const tick = async (): Promise<boolean> => {
+      polls++;
+      try {
+        const infos = await wrap.l1Connection.getMultipleAccountsInfo(
+          watchedKeys.map((w) => w.key),
+          'confirmed',
+        );
+        const ready = watchedKeys
+          .map((w, i) => ({ symbol: w.symbol, ready: infos[i]?.owner.toBase58() === flashProgramId }))
+          .filter((r) => r.ready);
+        if (ready.length > 0) {
+          process.stdout.write(
+            `\n  ${c.long('●')} ${c.primary.bold('withdraw watcher:')} ` +
+            `${ready.map((r) => r.symbol).join(', ')} ${c.long('ready')} — try ` +
+            `${c.cyan(`withdraw ${ready[0].symbol.toLowerCase()} max`)}\n`,
+          );
+          return true;
+        }
+      } catch { /* skip */ }
+      return false;
+    };
+
+    const arm = (): void => {
+      const t = setInterval(async () => {
+        if (await tick()) {
+          clearInterval(t);
+          return;
+        }
+        if (polls >= MAX_POLLS) {
+          clearInterval(t);
+          process.stdout.write(`\n  ${c.faint('withdraw watcher: stopped after 30 min — re-arm with `withdraw watch`')}\n`);
+        }
+      }, POLL_MS);
+      t.unref?.();
+    };
+    arm();
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Withdraw Watcher',
+        tone: 'info',
+        subtitle: `${DIAMOND}  ${c.muted(`watching ${heldSymbols.size} custodies · 30s poll · 30 min cap`)}`,
+        columns: 1,
+        rows: [...heldSymbols].map((s) => ({ label: s, value: c.faint('polling…') })),
+      }),
     };
   },
 };
@@ -1530,21 +1614,44 @@ export const magicIncrease: ToolDefinition = {
   }),
   async execute(params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
-    const r = await client.increasePosition(
-      params.market as string,
-      params.side as TradeSide,
-      params.sizeUsd as number,
-      (params.addCollateralUsd as number | undefined) ?? 0,
-    );
     const sym = String(params.market).toUpperCase();
     const sideStr = String(params.side);
+    const targetSide = params.side as TradeSide;
+    const addSize = params.sizeUsd as number;
+    const addColl = (params.addCollateralUsd as number | undefined) ?? 0;
+
+    // Pull existing position so we can show the full Existing / Added / New
+    // breakdown — same shape the open→increase auto-redirect produces. Bare
+    // `increase` used to show only one line which made it hard to verify the
+    // resulting size/leverage.
+    let existing: Awaited<ReturnType<typeof client.getPositions>>[number] | undefined;
+    try {
+      const positions = await client.getPositions();
+      existing = positions.find(
+        (p) => p.market.toUpperCase() === sym && String(p.side).toLowerCase() === sideStr,
+      );
+    } catch { /* fall through — render whatever we have */ }
+
+    const r = await client.increasePosition(sym, targetSide, addSize, addColl);
+
     const sideColor = sideStr === 'long' ? c.long : c.short;
-    const rows = [
-      { label: 'Added size', value: c.long(`+${formatUsd(params.sizeUsd as number)}`) },
-    ];
-    if (params.addCollateralUsd) {
-      rows.push({ label: 'Added collateral', value: c.long(`+${formatUsd(params.addCollateralUsd as number)}`) });
+    const rows: Array<{ label: string; value: string }> = [];
+    if (existing) {
+      rows.push({ label: 'Existing',   value: c.muted(`${formatUsd(existing.sizeUsd)} @ ${existing.leverage.toFixed(2)}x`) });
     }
+    rows.push({ label: 'Added size', value: c.long(`+${formatUsd(addSize)}`) });
+    if (addColl > 0) {
+      rows.push({ label: 'Added coll', value: c.long(`+${formatUsd(addColl)}`) });
+    }
+    if (existing) {
+      const newSize = existing.sizeUsd + addSize;
+      const newColl = existing.collateralUsd + addColl;
+      const newLev = newColl > 0 ? newSize / newColl : 0;
+      rows.push({ label: 'New size',   value: c.primary.bold(formatUsd(newSize)) });
+      if (addColl > 0) rows.push({ label: 'New coll',   value: c.primary.bold(formatUsd(newColl)) });
+      rows.push({ label: 'New lev',    value: c.primary.bold(`${newLev.toFixed(2)}x`) });
+    }
+
     return {
       success: true,
       message: renderCard({
@@ -2315,6 +2422,7 @@ export const magicTools: ToolDefinition[] = [
   magicDeposit,
   magicWithdraw,
   magicWithdrawStatus,
+  magicWithdrawWatch,
   magicOpen,
   magicClose,
   magicAddCollateral,

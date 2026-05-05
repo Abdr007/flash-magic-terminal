@@ -10,6 +10,8 @@ import { interpretCommand } from '../src/cli/interpreter.js';
 const cases: Array<[string, { alias: string; params: Record<string, unknown> } | null]> = [
   ['withdraw status',          { alias: 'withdraw-status', params: {} }],
   ['Withdraw Status',          { alias: 'withdraw-status', params: {} }],
+  ['withdraw watch',           { alias: 'withdraw-watch', params: {} }],
+  ['Withdraw Watch',           { alias: 'withdraw-watch', params: {} }],
   ['withdraw usdc 10',         { alias: 'withdraw', params: { token: 'USDC', amount: 10 } }],
   ['withdraw usdc max',        { alias: 'withdraw', params: { token: 'USDC', amount: 'max' } }],
   ['withdraw usdc all',        { alias: 'withdraw', params: { token: 'USDC', amount: 'max' } }],
