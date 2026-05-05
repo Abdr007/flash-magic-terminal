@@ -17,6 +17,22 @@ updates:
           - "eslint*"
           - "@typescript-eslint/*"
           - "prettier"
+    ignore:
+      # SDK + chain deps are version-pinned for binary compatibility
+      - dependency-name: "@flash_trade/magic-trade-client"
+      - dependency-name: "@magicblock-labs/ephemeral-rollups-sdk"
+      - dependency-name: "@solana/web3.js"
+      - dependency-name: "@solana/spl-token"
+      - dependency-name: "@coral-xyz/anchor"
+      # Pinned to match the SDK dependency chain (bs58 6 breaks @solana/web3.js 1.x)
+      - dependency-name: "bs58"
+        update-types: ["version-update:semver-major"]
+      # Stay on TypeScript 5.x — TS 6 is a major release with breakages we haven't audited
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # Engines is Node >=22, so @types/node should track the 22.x line
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
