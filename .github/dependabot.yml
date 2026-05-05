@@ -33,6 +33,15 @@ updates:
       # Engines is Node >=22, so @types/node should track the 22.x line
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # ESLint v10, vitest v4, dotenv v17 are major bumps that need a deliberate audit
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@eslint/js"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "vitest"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "dotenv"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
