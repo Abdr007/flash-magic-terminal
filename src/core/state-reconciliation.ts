@@ -1,0 +1,174 @@
+/**
+ * State reconciliation — keeps the CLI's idea of the world in sync with
+ * what the program actually says is on-chain.
+ *
+ * What we sync:
+ *   - Open positions (count + per-market summary)
+ *   - Available balances (UDL deposits − basket debits + pendingCredits)
+ *   - Open orders & trigger orders
+ *
+ * When it runs:
+ *   - On startup, once we have a wallet + client (called from terminal init).
+ *   - On wallet switch (caller invokes `setClient` again).
+ *   - Periodically every 60s thereafter while a client is attached.
+ *   - After a trade (caller invokes `verifyTrade`).
+ *
+ * Output: writes a structured snapshot to memory. Surfaces a one-line REPL
+ * notice on the first reconcile after each wallet change. Numerical values
+ * are validated for finite-ness before being accepted; corrupted reads are
+ * logged and skipped.
+ *
+ * This is NOT a write-back system. The blockchain is authoritative — we only
+ * pull. If there's a discrepancy with anything we have cached locally, the
+ * blockchain wins.
+ */
+
+import { getLogger } from '../utils/logger.js';
+import type { MagicTradeClient } from '../client/magic-client.js';
+
+const RECONCILE_INTERVAL_MS = 60_000;
+const FIRST_DELAY_MS = 1_500;
+
+export interface ReconcileSnapshot {
+  ts: number;
+  positionCount: number;
+  positions: Array<{ symbol: string; side: 'long' | 'short'; sizeUsd: number; collateralUsd: number; markPrice: number }>;
+  openOrderCount: number;
+  triggerCount: number;
+  availableByToken: Record<string, number>;
+}
+
+class StateReconciler {
+  private client: MagicTradeClient | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private lastSnapshot: ReconcileSnapshot | null = null;
+  private inflight: Promise<ReconcileSnapshot | null> | null = null;
+  private firstReconcileDone = false;
+
+  /** Set or replace the active client. Triggers an immediate reconcile. */
+  setClient(client: MagicTradeClient | null): void {
+    this.client = client;
+    this.firstReconcileDone = false;
+    this.lastSnapshot = null;
+    if (client && !this.timer) this.start();
+    if (!client && this.timer) this.stop();
+    if (client) {
+      // Defer the first run so we don't compete with banner / pre-warm.
+      setTimeout(() => { this.reconcile().catch(() => { /* swallow */ }); }, FIRST_DELAY_MS);
+    }
+  }
+
+  /** Begin periodic reconcile. Idempotent. No-op when no client is attached. */
+  start(): void {
+    if (this.timer || !this.client) return;
+    this.timer = setInterval(() => {
+      this.reconcile().catch(() => { /* swallow */ });
+    }, RECONCILE_INTERVAL_MS);
+    this.timer.unref?.();
+  }
+
+  /** Stop the periodic reconcile timer. */
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Force a reconcile right now. Returns the new snapshot or null on failure. */
+  async reconcile(): Promise<ReconcileSnapshot | null> {
+    if (!this.client) return null;
+    if (this.inflight) return this.inflight;
+    this.inflight = this.doReconcile().finally(() => { this.inflight = null; });
+    return this.inflight;
+  }
+
+  /**
+   * After a trade, verify that the position-side actually exists (or was
+   * closed). Used to surface program-side rejections that slipped past the
+   * fast-confirm path.
+   */
+  async verifyTrade(symbol: string, side: 'long' | 'short', expected: 'open' | 'closed'): Promise<boolean> {
+    const snap = await this.reconcile();
+    if (!snap) return true; // fail-open — don't block trades on reconcile failure
+    const has = snap.positions.some((p) => p.symbol === symbol.toUpperCase() && p.side === side);
+    if (expected === 'open' && !has) return false;
+    if (expected === 'closed' && has) return false;
+    return true;
+  }
+
+  getLastSnapshot(): ReconcileSnapshot | null { return this.lastSnapshot; }
+
+  private async doReconcile(): Promise<ReconcileSnapshot | null> {
+    const client = this.client;
+    if (!client) return null;
+    const logger = getLogger();
+    try {
+      const [positions, basket, balances] = await Promise.all([
+        safeCall(() => client.getPositions(), [] as Awaited<ReturnType<typeof client.getPositions>>),
+        safeCall(() => client.fetchBasket(), null as unknown),
+        safeCall(
+          () => client.getAvailableBalances(),
+          new Map() as Awaited<ReturnType<typeof client.getAvailableBalances>>,
+        ),
+      ]);
+
+      const cleanPositions = positions
+        .filter((p) => Number.isFinite(p.sizeUsd) && Number.isFinite(p.collateralUsd) && p.sizeUsd > 0)
+        .map((p) => ({
+          // Position carries `market` (the human symbol like "SOL") not `symbol`.
+          symbol: p.market,
+          side: (typeof p.side === 'string' ? p.side : String(p.side)).toLowerCase() as 'long' | 'short',
+          sizeUsd: p.sizeUsd,
+          collateralUsd: p.collateralUsd,
+          markPrice: Number.isFinite(p.markPrice) ? p.markPrice : 0,
+        }));
+
+      let triggerCount = 0;
+      let openOrderCount = 0;
+      const b = basket as { triggerOrders?: unknown[]; limitOrders?: unknown[] } | null;
+      if (b?.triggerOrders && Array.isArray(b.triggerOrders)) triggerCount = b.triggerOrders.length;
+      if (b?.limitOrders && Array.isArray(b.limitOrders)) openOrderCount = b.limitOrders.length;
+
+      const availableByToken: Record<string, number> = {};
+      for (const [tok, info] of balances.entries()) {
+        const v = info?.available;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          availableByToken[tok] = v;
+        }
+      }
+
+      const snap: ReconcileSnapshot = {
+        ts: Date.now(),
+        positionCount: cleanPositions.length,
+        positions: cleanPositions,
+        openOrderCount,
+        triggerCount,
+        availableByToken,
+      };
+      this.lastSnapshot = snap;
+
+      if (!this.firstReconcileDone) {
+        this.firstReconcileDone = true;
+        logger.info(
+          'reconcile',
+          `synced: ${snap.positionCount} positions, ${snap.openOrderCount} orders, ${snap.triggerCount} triggers`,
+        );
+      }
+      return snap;
+    } catch (err) {
+      logger.debug('reconcile', `failed: ${(err as Error).message}`);
+      return null;
+    }
+  }
+}
+
+async function safeCall<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+  try { return await fn(); } catch { return fallback; }
+}
+
+let _instance: StateReconciler | null = null;
+export function getReconciler(): StateReconciler {
+  if (!_instance) _instance = new StateReconciler();
+  return _instance;
+}

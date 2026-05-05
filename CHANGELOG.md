@@ -7,9 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- Auto RPC failover on slot-lag / latency degradation (planned)
-- Pyth schedule-driven market session detection (planned)
-- Volume indexer wired into the live monitor (planned)
+- Auto RPC failover: background slot-lag + latency probes per endpoint, with 60 s cooldown and live REPL notice on switch.
+- State reconciliation: pulls open positions, basket, and balances ~1.5 s after start and again every 60 s while a client is attached. Post-trade `verifyTrade` available.
+- 24 h volume column in the live monitor: pulls `fstats.io/api/v1/volume/by-market?days=1` (60 s cache, soft circuit breaker on repeated failure), falls back to the in-process Anchor event indexer for markets fstats doesn't cover.
+- Pyth-schedule-driven market hours: parses `attributes.schedule` from the Hermes feed registry per [docs.pyth.network](https://docs.pyth.network/price-feeds/core/market-hours). Replaces hardcoded ET-time logic. Holiday calendar respected.
 
 ## [0.1.0] — 2026-05-04
 

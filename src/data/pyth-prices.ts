@@ -36,7 +36,221 @@ export interface PythPrice {
 
 interface HermesFeed {
   id: string;
-  attributes: { symbol?: string; base?: string; quote_currency?: string; asset_type?: string };
+  attributes: {
+    symbol?: string;
+    base?: string;
+    quote_currency?: string;
+    asset_type?: string;
+    /**
+     * Trading schedule per Pyth's published format:
+     *   "<IANA-tz>;<7 day-segments>;<holidays>"
+     *
+     * Day order in the 7 segments is Mon, Tue, Wed, Thu, Fri, Sat, Sun.
+     * Each segment is one of:
+     *   - "C"            closed all day
+     *   - "O"            open 24h
+     *   - "HHMM-HHMM"    open in that local-time window
+     *   - multiple ranges separated by "&"
+     *
+     * Holidays are comma-separated "MMDD/<spec>" where spec is "C" or
+     * "HHMM-HHMM". See https://docs.pyth.network/price-feeds/core/market-hours.
+     */
+    schedule?: string;
+  };
+}
+
+interface DayWindow {
+  /** Minutes since local midnight, inclusive. */
+  openMin: number;
+  /** Minutes since local midnight, exclusive. */
+  closeMin: number;
+}
+
+interface ParsedSchedule {
+  /** IANA timezone identifier (e.g. "America/New_York"). */
+  tz: string;
+  /** Index 0=Mon, 6=Sun. Each entry is the day's open windows. */
+  weekly: DayWindow[][];
+  /** "MMDD" → either "closed" or replacement windows for that calendar date. */
+  holidays: Map<string, DayWindow[] | 'closed'>;
+}
+
+/** Minutes since local midnight from "HHMM" (e.g. "0930" → 570). */
+function hhmmToMin(s: string): number {
+  if (!/^\d{4}$/.test(s)) return Number.NaN;
+  const h = parseInt(s.slice(0, 2), 10);
+  const m = parseInt(s.slice(2, 4), 10);
+  if (h > 24 || m > 59) return Number.NaN;
+  return h * 60 + m;
+}
+
+/** Parse one day or holiday spec ("C", "O", "HHMM-HHMM", "0900-1200&1300-1700"). */
+function parseDaySpec(spec: string): DayWindow[] | 'closed' {
+  const trimmed = spec.trim().toUpperCase();
+  if (trimmed === 'C' || trimmed === '') return 'closed';
+  if (trimmed === 'O') return [{ openMin: 0, closeMin: 24 * 60 }];
+  const out: DayWindow[] = [];
+  for (const range of trimmed.split('&')) {
+    const m = range.match(/^(\d{4})-(\d{4})$/);
+    if (!m) continue;
+    const o = hhmmToMin(m[1]);
+    const c = hhmmToMin(m[2]);
+    if (Number.isNaN(o) || Number.isNaN(c)) continue;
+    // 0000-0000 is sometimes used for "open" — normalise to full-day.
+    if (o === c) {
+      out.push({ openMin: 0, closeMin: 24 * 60 });
+    } else if (c < o) {
+      // Overnight (e.g. 1800-0200): split into [open..midnight] + [midnight..close]
+      out.push({ openMin: o, closeMin: 24 * 60 });
+      out.push({ openMin: 0, closeMin: c });
+    } else {
+      out.push({ openMin: o, closeMin: c });
+    }
+  }
+  return out.length > 0 ? out : 'closed';
+}
+
+/** Parse a full schedule string. Returns null if the string is unrecognisable. */
+export function parseSchedule(raw: string | undefined): ParsedSchedule | null {
+  if (!raw) return null;
+  const parts = raw.split(';');
+  if (parts.length < 2) return null;
+  const tz = parts[0].trim();
+  if (!tz) return null;
+  const daySpecs = parts[1].split(',');
+  if (daySpecs.length < 7) return null;
+  const weekly: DayWindow[][] = [];
+  for (let i = 0; i < 7; i++) {
+    const parsed = parseDaySpec(daySpecs[i]);
+    weekly.push(parsed === 'closed' ? [] : parsed);
+  }
+  const holidays = new Map<string, DayWindow[] | 'closed'>();
+  if (parts.length >= 3 && parts[2].trim()) {
+    for (const entry of parts[2].split(',')) {
+      const [date, spec] = entry.split('/');
+      if (!date || !spec) continue;
+      const dateKey = date.trim();
+      if (!/^\d{4}$/.test(dateKey)) continue;
+      holidays.set(dateKey, parseDaySpec(spec));
+    }
+  }
+  return { tz, weekly, holidays };
+}
+
+/**
+ * Snapshot of the schedule "now" in the schedule's own timezone. Used both
+ * for evaluating the current state and walking forward to find the next open.
+ */
+function localContext(schedule: ParsedSchedule, when: Date): {
+  /** 0=Mon..6=Sun (Pyth ordering, same as schedule.weekly). */
+  dayIdx: number;
+  minutesOfDay: number;
+  /** "MMDD" string for today, in schedule TZ. */
+  mmdd: string;
+} {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: schedule.tz,
+    weekday: 'short', hour: 'numeric', minute: 'numeric', month: '2-digit', day: '2-digit',
+    hour12: false,
+  }).formatToParts(when);
+  const wkRaw = parts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
+  // Intl returns Sun..Sat (0..6) typically; we convert to Pyth Mon..Sun (0..6).
+  const intlOrder = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const intlIdx = intlOrder.indexOf(wkRaw);
+  const dayIdx = intlIdx <= 0 ? 6 : intlIdx - 1; // Sun → 6, Mon → 0, ...
+  const hour = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10);
+  const minute = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10);
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return { dayIdx, minutesOfDay: hour * 60 + minute, mmdd: `${month}${day}` };
+}
+
+/** What windows apply on a given (dayIdx, mmdd)? Holiday overrides weekly. */
+function windowsFor(schedule: ParsedSchedule, dayIdx: number, mmdd: string): DayWindow[] {
+  const holiday = schedule.holidays.get(mmdd);
+  if (holiday === 'closed') return [];
+  if (Array.isArray(holiday)) return holiday;
+  return schedule.weekly[dayIdx] ?? [];
+}
+
+/** Friendly summary of a weekly schedule (e.g. "Mon-Fri 09:30-16:00 America/New_York"). */
+export function describeWeekly(schedule: ParsedSchedule): string {
+  const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  // Group consecutive identical days for compactness.
+  const groups: Array<{ days: number[]; sig: string; windows: DayWindow[] }> = [];
+  for (let i = 0; i < 7; i++) {
+    const w = schedule.weekly[i];
+    const sig = JSON.stringify(w);
+    const last = groups[groups.length - 1];
+    if (last && last.sig === sig && last.days[last.days.length - 1] === i - 1) {
+      last.days.push(i);
+    } else {
+      groups.push({ days: [i], sig, windows: w });
+    }
+  }
+  const formatRange = (w: DayWindow[]): string => {
+    if (w.length === 0) return 'closed';
+    if (w.length === 1 && w[0].openMin === 0 && w[0].closeMin === 24 * 60) return '24h';
+    return w.map((win) => `${minToHHMM(win.openMin)}-${minToHHMM(win.closeMin)}`).join(' & ');
+  };
+  const formatGroup = (g: { days: number[]; windows: DayWindow[] }): string => {
+    const days = g.days.length === 1
+      ? dayNames[g.days[0]]
+      : `${dayNames[g.days[0]]}-${dayNames[g.days[g.days.length - 1]]}`;
+    return `${days} ${formatRange(g.windows)}`;
+  };
+  const open = groups.filter((g) => g.windows.length > 0);
+  if (open.length === 0) return `closed (${schedule.tz})`;
+  return `${open.map(formatGroup).join(', ')} (${schedule.tz})`;
+}
+
+function minToHHMM(min: number): string {
+  const h = Math.floor(min / 60) % 24;
+  const m = min % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/** "tomorrow 09:30 America/New_York" for the next-open ISO. */
+export function formatNextOpen(tz: string, iso: string): string {
+  const when = new Date(iso);
+  const local = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz,
+    weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(when);
+  const wk = local.find((p) => p.type === 'weekday')?.value ?? '';
+  const hh = local.find((p) => p.type === 'hour')?.value ?? '00';
+  const mm = local.find((p) => p.type === 'minute')?.value ?? '00';
+  return `${wk} ${hh}:${mm} ${tz}`;
+}
+
+/** Evaluate where we are in `schedule` right now. */
+export function evaluateSchedule(
+  schedule: ParsedSchedule,
+  now: Date = new Date(),
+): { state: 'open' | 'closed' | 'break'; openWindow?: DayWindow; nextOpenIso?: string } {
+  const ctx = localContext(schedule, now);
+  const today = windowsFor(schedule, ctx.dayIdx, ctx.mmdd);
+  const inside = today.find((w) => ctx.minutesOfDay >= w.openMin && ctx.minutesOfDay < w.closeMin);
+  if (inside) {
+    return { state: 'open', openWindow: inside };
+  }
+  // If today has a window later, mark "break" if we're between windows; "closed" otherwise.
+  const laterToday = today.find((w) => w.openMin > ctx.minutesOfDay);
+  const earlierToday = today.find((w) => w.closeMin <= ctx.minutesOfDay);
+  if (laterToday && earlierToday) {
+    return { state: 'break' };
+  }
+  // Walk forward up to 14 days to find the next open minute.
+  for (let offset = laterToday ? 0 : 1; offset <= 14; offset++) {
+    const probe = new Date(now.getTime() + offset * 24 * 60 * 60 * 1000);
+    const probeCtx = localContext(schedule, probe);
+    const windows = windowsFor(schedule, probeCtx.dayIdx, probeCtx.mmdd);
+    for (const w of windows) {
+      if (offset === 0 && w.openMin <= probeCtx.minutesOfDay) continue;
+      return { state: 'closed', nextOpenIso: probe.toISOString() };
+    }
+  }
+  return { state: 'closed' };
 }
 
 interface HermesPriceUpdate {
@@ -55,8 +269,10 @@ export class PythPriceService {
   /** ticker (e.g. "Crypto.SOL/USD") → 32-byte hex feed id */
   private feedIdByTicker = new Map<string, string>();
   private tickerByFeedId = new Map<string, string>();
-  /** ticker → asset class (Crypto/Equity/FX/Metal/Commodities/...) for trading-hours hints. */
+  /** ticker → asset class (Crypto/Equity/FX/Metal/Commodities/...) for fallback hints. */
   private assetTypeByTicker = new Map<string, string>();
+  /** ticker → parsed Pyth schedule (the source of truth for trading hours). */
+  private scheduleByTicker = new Map<string, ParsedSchedule>();
   private historyCache = new Map<string, { priceAgo: number; fetchedAt: number }>();
   /** Per-ticker market open/closed cache for trading-side gating (30s TTL). */
   private statusCache = new Map<string, { open: boolean; staleSeconds: number; checkedAt: number }>();
@@ -66,18 +282,29 @@ export class PythPriceService {
   private initPromise: Promise<void> | null = null;
 
   /**
-   * Compute the current trading session for a ticker, anchored to US Eastern
-   * (Flash V2 uses this same convention — the UI shows "Post-Market Session
-   * Open" for equities at 3am ET, "Market Session" 9:30-4, etc.).
+   * Current trading session for a ticker, driven by the Pyth-published schedule
+   * attribute (see https://docs.pyth.network/price-feeds/core/market-hours).
    *
-   *   crypto         → always 'open'
-   *   us-equity      → 'pre' (4-9:30), 'regular' (9:30-16), 'post' (16-20), 'closed' otherwise
-   *   fx             → 'open' Sun 17:00 → Fri 17:00 ET, else 'closed'
-   *   metal/commodity→ 'open' with a 'break' window 17-18 ET daily
-   *
-   * The label maps to a colored dot + short tag in the monitor.
+   * Returns 'open' | 'closed' | 'break' from the schedule, plus a short label.
+   * Crypto / rates / unknown asset types fall through to 24/7 since Pyth often
+   * omits a schedule for those. The asset-class fallback is only used when no
+   * schedule is registered yet (e.g. before init() resolves).
    */
   marketSession(ticker: string): { state: 'regular' | 'pre' | 'post' | 'open' | 'break' | 'closed'; label: string } {
+    const sched = this.scheduleByTicker.get(ticker);
+    if (sched) {
+      const ev = evaluateSchedule(sched);
+      if (ev.state === 'open') {
+        // Surface a richer label for equities so the UI can distinguish
+        // pre/regular/post when the feed publishes outside the regular session.
+        return { state: 'open', label: this.deriveOpenLabel(ticker, ev.openWindow) };
+      }
+      if (ev.state === 'break') return { state: 'break', label: 'Break' };
+      return { state: 'closed', label: 'Closed' };
+    }
+
+    // Fallback: asset-class heuristics (used pre-init or for feeds without a
+    // schedule attribute, e.g. crypto). Matches the V2 UI semantics.
     const cls = this.assetTypeByTicker.get(ticker)?.toLowerCase()
       ?? (ticker.startsWith('Crypto.') ? 'crypto'
         : ticker.startsWith('Equity.') ? 'equity'
@@ -86,52 +313,52 @@ export class PythPriceService {
         : ticker.startsWith('Commodities.') ? 'commodities'
         : ticker.startsWith('Rates.') ? 'rates'
         : 'unknown');
-
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/New_York',
-      weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false,
-    }).formatToParts(new Date());
-    const tzWeekday = parts.find((p) => p.type === 'weekday')?.value ?? 'Mon';
-    const tzHour = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10);
-    const tzMinute = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10);
-    const dayIdx = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(tzWeekday);
-    const minutesOfDay = tzHour * 60 + tzMinute;
-    const isWeekday = dayIdx >= 1 && dayIdx <= 5;
-
     if (cls === 'crypto' || cls === 'rates' || cls === 'unknown') {
       return { state: 'open', label: '24/7' };
     }
-    if (cls === 'equity') {
-      if (!isWeekday) return { state: 'closed', label: 'Closed' };
-      if (minutesOfDay >= 4 * 60 && minutesOfDay < 9 * 60 + 30) return { state: 'pre', label: 'Pre-Mkt' };
-      if (minutesOfDay >= 9 * 60 + 30 && minutesOfDay < 16 * 60) return { state: 'regular', label: 'Market' };
-      if (minutesOfDay >= 16 * 60 && minutesOfDay < 20 * 60) return { state: 'post', label: 'Post-Mkt' };
-      return { state: 'closed', label: 'Closed' };
-    }
-    if (cls === 'fx') {
-      // Sun 17:00 → Fri 17:00 ET continuous.
-      if (dayIdx === 6) return { state: 'closed', label: 'Closed' }; // Sat
-      if (dayIdx === 0 && minutesOfDay < 17 * 60) return { state: 'closed', label: 'Closed' };
-      if (dayIdx === 5 && minutesOfDay >= 17 * 60) return { state: 'closed', label: 'Closed' };
-      return { state: 'open', label: 'Open' };
-    }
-    if (cls === 'metal' || cls === 'commodities') {
-      // Sun 18:00 → Fri 17:00 ET, 1hr daily break 17-18 ET.
-      if (dayIdx === 6) return { state: 'closed', label: 'Closed' };
-      if (dayIdx === 0 && minutesOfDay < 18 * 60) return { state: 'closed', label: 'Closed' };
-      if (dayIdx === 5 && minutesOfDay >= 17 * 60) return { state: 'closed', label: 'Closed' };
-      // Weekday break 17:00-18:00
-      if (minutesOfDay >= 17 * 60 && minutesOfDay < 18 * 60) return { state: 'break', label: 'Break' };
-      return { state: 'open', label: 'Open' };
-    }
-    return { state: 'open', label: '' };
+    return { state: 'open', label: 'Open' };
   }
 
   /**
-   * Human-readable trading-hours hint per asset class. Falls back to ticker
-   * prefix if the registry didn't supply asset_type. All times in US Eastern.
+   * For an open feed: try to label by trading-day position.
+   * Equity feeds typically declare 0930-1600 (regular). Pre/post variants
+   * declare separate windows. We label by where the feed currently sits
+   * within US-equity day boundaries, otherwise just "Open".
+   */
+  private deriveOpenLabel(ticker: string, win?: DayWindow): string {
+    const cls = (this.assetTypeByTicker.get(ticker) ?? '').toLowerCase();
+    if (cls === 'crypto') return '24/7';
+    if (cls === 'equity' && win) {
+      // Heuristic — only meaningful for US ticker schedules.
+      const REG_OPEN = 9 * 60 + 30;
+      const REG_CLOSE = 16 * 60;
+      if (win.openMin >= REG_OPEN && win.closeMin <= REG_CLOSE) return 'Market';
+      if (win.closeMin <= REG_OPEN) return 'Pre-Mkt';
+      if (win.openMin >= REG_CLOSE) return 'Post-Mkt';
+    }
+    return 'Open';
+  }
+
+  /**
+   * Human-readable trading-hours hint. Prefers Pyth's schedule when available,
+   * falls back to asset-class heuristics otherwise. All times in the schedule's
+   * declared timezone.
    */
   marketHoursHint(ticker: string): { hours: string; nextOpen: string } {
+    const sched = this.scheduleByTicker.get(ticker);
+    if (sched) {
+      const ev = evaluateSchedule(sched);
+      const hours = describeWeekly(sched);
+      const nextOpen = ev.state === 'open' ? 'open now'
+        : ev.nextOpenIso ? `next open: ${formatNextOpen(sched.tz, ev.nextOpenIso)}`
+        : '';
+      return { hours, nextOpen };
+    }
+    return this.legacyHoursHint(ticker);
+  }
+
+  /** Pre-schedule fallback. Only invoked if Pyth didn't publish a schedule. */
+  private legacyHoursHint(ticker: string): { hours: string; nextOpen: string } {
     const cls = this.assetTypeByTicker.get(ticker)?.toLowerCase()
       ?? (ticker.startsWith('Crypto.') ? 'crypto'
         : ticker.startsWith('Equity.') ? 'equity'
@@ -227,6 +454,10 @@ export class PythPriceService {
             this.feedIdByTicker.set(sym, f.id);
             this.tickerByFeedId.set(f.id, sym);
             if (f.attributes?.asset_type) this.assetTypeByTicker.set(sym, f.attributes.asset_type);
+            if (f.attributes?.schedule) {
+              const parsed = parseSchedule(f.attributes.schedule);
+              if (parsed) this.scheduleByTicker.set(sym, parsed);
+            }
           }
         }
         this.initialised = true;

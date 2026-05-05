@@ -18,6 +18,8 @@ import { c, pad } from './magic-theme.js';
 import { TermRenderer } from './term-renderer.js';
 import { MagicTradeClient } from '../client/magic-client.js';
 import { getPythService } from '../data/pyth-prices.js';
+import { getFstatsVolumeService } from '../data/fstats-volume.js';
+import { getVolumeIndexer } from '../data/volume-indexer.js';
 import { getLogger } from '../utils/logger.js';
 
 interface MonitorDeps {
@@ -36,10 +38,14 @@ interface MarketRow {
   price: number;
   change: number;
   totalOi: number;
+  /** 24h trading volume in USD (fstats.io for V1-overlap markets, in-process indexer otherwise). */
+  volume24hUsd: number;
+  /** Where the volume came from — used to subdue the cell when we have nothing yet. */
+  volumeSource: 'fstats' | 'indexer' | 'none';
   longPct: number;
   shortPct: number;
   priceDirection: 'up' | 'down' | 'flat';
-  /** Trading session computed from asset class + current ET time (matches V2 UI). */
+  /** Trading session derived from the Pyth schedule attribute (regular/pre/post/open/break/closed). */
   sessionState: 'regular' | 'pre' | 'post' | 'open' | 'break' | 'closed';
   sessionLabel: string;
 }
@@ -91,6 +97,11 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
 
   const renderer = new TermRenderer();
   let running = true;
+  // Per-market 24h volume — primarily from fstats, with the in-process indexer
+  // as a warm-start fallback. Refreshed via fstats getVolumes() (60s TTL).
+  const fstatsVol = getFstatsVolumeService();
+  let volumesBySymbol: Map<string, { volumeUsd: number; trades: number }> = new Map();
+  let lastVolumeFetchAt = 0;
 
   // ─── STEP 1: isolate input before any rendering ──────────────
   deps.rl.pause();
@@ -177,6 +188,14 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       const t0 = performance.now();
       return p.then((value) => ({ value, ms: Math.round(performance.now() - t0) }));
     };
+
+    // Refresh volumes lazily — fstats has its own 60s cache so we can call
+    // every loop iteration without hammering them, but we'd rather not even
+    // attempt the network round-trip when the cache is fresh.
+    if (now - lastVolumeFetchAt > 30_000) {
+      lastVolumeFetchAt = now;
+      fstatsVol.getVolumes().then((v) => { volumesBySymbol = v; }).catch(() => { /* keep last */ });
+    }
 
     const [oracleRes, marketsRes, rpcRes] = await Promise.all([
       timed(pyth.getPrices(tickers).catch(() => new Map() as Map<string, ReturnType<typeof pyth.getPrices> extends Promise<Map<string, infer U>> ? U : never>)),
@@ -274,14 +293,35 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       prevLongPct.set(s.symbol, longPct);
       pushSnapshot(s.symbol, { timestamp: now, price: tp.price, totalOi, longPct });
 
-      // Trading session — same logic V2 UI uses (asset class + ET time).
+      // Trading session — driven by Pyth's `attributes.schedule` per feed,
+      // with asset-class fallback for crypto / unknown.
       const session = pyth.marketSession(s.pythTicker);
+
+      // 24h volume: prefer fstats numbers (Flash's own indexer covers V1
+      // markets), fall back to our in-process Anchor event indexer for
+      // anything fstats doesn't cover (V2-only / new markets).
+      const fstatsHit = volumesBySymbol.get(s.symbol.toUpperCase());
+      let volume24hUsd = 0;
+      let volumeSource: MarketRow['volumeSource'] = 'none';
+      if (fstatsHit && fstatsHit.volumeUsd > 0) {
+        volume24hUsd = fstatsHit.volumeUsd;
+        volumeSource = 'fstats';
+      } else {
+        const indexer = getVolumeIndexer();
+        const local = indexer?.getVolumes().get(s.symbol);
+        if (local && local > 0) {
+          volume24hUsd = local;
+          volumeSource = 'indexer';
+        }
+      }
 
       rows.push({
         symbol: s.symbol,
         price: tp.price,
         change: tp.priceChange24h,
         totalOi,
+        volume24hUsd,
+        volumeSource,
         longPct,
         shortPct,
         priceDirection,
@@ -353,6 +393,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       c.muted('Price'.padStart(14)),
       c.muted('24h Change'.padStart(12)),
       c.muted('Open Interest'.padStart(16)),
+      c.muted('24h Volume'.padStart(14)),
       c.muted('Long / Short'.padStart(14)),
     ].join('');
 
@@ -394,12 +435,20 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : r.change < 0 ? c.short(changeRaw)
         : c.faint(changeRaw);
       const oiStr = formatUsd(r.totalOi).padStart(16);
+      const volRaw = r.volumeSource === 'none'
+        ? '—'.padStart(14)
+        : formatUsd(r.volume24hUsd).padStart(14);
+      const volStr = r.volumeSource === 'none'
+        ? c.faint(volRaw)
+        : r.volumeSource === 'indexer'
+          ? c.muted(volRaw) // dimmer until fstats kicks in / for V2-only markets
+          : volRaw;
       const ratio = `${r.longPct} / ${r.shortPct}`.padStart(14);
       const ratioColored =
         r.longPct > 60 ? c.long(ratio)
           : r.shortPct > 60 ? c.short(ratio)
           : c.faint(ratio);
-      lines.push(`${sym}${coloredPrice}${change}${oiStr}${ratioColored}`);
+      lines.push(`${sym}${coloredPrice}${change}${oiStr}${volStr}${ratioColored}`);
     }
 
     if (visibleRows.length === 0) lines.push(c.faint('  No active markets found.'));

@@ -13,6 +13,7 @@
  */
 
 import { Connection } from '@solana/web3.js';
+import { getLogger } from '../utils/logger.js';
 
 export interface RpcEndpoint {
   url: string;
@@ -22,6 +23,35 @@ export interface RpcEndpoint {
 export type ConnectionChangeCallback = (conn: Connection, ep: RpcEndpoint) => void;
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+/**
+ * Automatic-failover thresholds. Tunable from outside via `setHealthOptions`,
+ * but the defaults are chosen to be conservative — never fail over on a
+ * single hiccup, never fail over more than once per cooldown.
+ */
+export interface HealthOptions {
+  /** Probe interval, ms. */
+  intervalMs: number;
+  /** Latency above this counts as a "slow" probe (ms). */
+  slowLatencyMs: number;
+  /** Slot lag (vs. best-known peer) above this counts as a "lagging" probe. */
+  slowSlotLag: number;
+  /** Consecutive bad probes required to trigger failover. */
+  badProbeThreshold: number;
+  /** Minimum gap between two failover events (ms). Prevents flapping. */
+  failoverCooldownMs: number;
+  /** Max parallel probe latency for backups; -1 disables. */
+  probeTimeoutMs: number;
+}
+
+const DEFAULT_HEALTH_OPTIONS: HealthOptions = {
+  intervalMs: 30_000,
+  slowLatencyMs: 2_000,
+  slowSlotLag: 50,
+  badProbeThreshold: 3,
+  failoverCooldownMs: 60_000,
+  probeTimeoutMs: 4_000,
+};
 
 function labelFromUrl(url: string): string {
   try {
@@ -44,6 +74,12 @@ export class RpcManager {
   private activeIdx = 0;
   private _conn: Connection;
   private latencyByUrl = new Map<string, number>();
+  private slotByUrl = new Map<string, number>();
+  private consecutiveBadProbes = 0;
+  private healthTimer: NodeJS.Timeout | null = null;
+  private healthOptions: HealthOptions = DEFAULT_HEALTH_OPTIONS;
+  private lastFailoverAt = 0;
+  private failoverHandler: ((from: RpcEndpoint, to: RpcEndpoint, reason: string) => void) | null = null;
   private onChange: ConnectionChangeCallback | null = null;
 
   constructor(initialUrls: string[]) {
@@ -115,6 +151,109 @@ export class RpcManager {
         ms: await this.measureOne(ep.url, timeoutMs),
       })),
     );
+  }
+
+  // ─── Auto failover ─────────────────────────────────────────────
+
+  /** Override the default health-monitor thresholds. */
+  setHealthOptions(opts: Partial<HealthOptions>): void {
+    this.healthOptions = { ...this.healthOptions, ...opts };
+  }
+
+  /** Subscribe to failover events (one callback total). */
+  setFailoverHandler(cb: (from: RpcEndpoint, to: RpcEndpoint, reason: string) => void): void {
+    this.failoverHandler = cb;
+  }
+
+  /**
+   * Start the background health monitor. Idempotent — calling twice is a
+   * no-op. Disabled when only one endpoint is configured (nothing to fail
+   * over to). The probe runs an active getSlot on every endpoint each tick,
+   * tracks slot-lag vs. the best-known peer, and switches the active endpoint
+   * when the current one accumulates `badProbeThreshold` bad probes in a row.
+   */
+  startHealthMonitor(): void {
+    if (this.healthTimer || this.endpoints.length < 2) return;
+    const tick = () => {
+      this.runHealthProbe().catch((err) => {
+        getLogger().debug('rpc-health', `probe failed: ${(err as Error).message}`);
+      });
+    };
+    // Wait one interval before the first tick so we don't compete with startup.
+    this.healthTimer = setInterval(tick, this.healthOptions.intervalMs);
+    this.healthTimer.unref?.();
+  }
+
+  /** Stop the background health monitor. */
+  stopHealthMonitor(): void {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  /** One probe round: latency + slot per endpoint, decide whether to fail over. */
+  private async runHealthProbe(): Promise<void> {
+    const opts = this.healthOptions;
+    const probes = await Promise.all(
+      this.endpoints.map(async (ep) => {
+        const conn = ep.url === this.activeEndpoint.url ? this._conn : new Connection(ep.url, 'confirmed');
+        const t0 = Date.now();
+        try {
+          const slot = await Promise.race([
+            conn.getSlot('confirmed'),
+            new Promise<number>((_, rej) => setTimeout(() => rej(new Error('timeout')), opts.probeTimeoutMs)),
+          ]);
+          const ms = Date.now() - t0;
+          this.latencyByUrl.set(ep.url, ms);
+          this.slotByUrl.set(ep.url, slot);
+          return { ep, ms, slot, ok: true };
+        } catch {
+          this.latencyByUrl.set(ep.url, -1);
+          return { ep, ms: -1, slot: -1, ok: false };
+        }
+      }),
+    );
+
+    const bestSlot = Math.max(0, ...probes.filter((p) => p.ok).map((p) => p.slot));
+    const active = probes.find((p) => p.ep.url === this.activeEndpoint.url);
+    if (!active) return;
+
+    const slotLag = active.ok && bestSlot > 0 ? bestSlot - active.slot : 0;
+    const isBad = !active.ok
+      || (active.ms > 0 && active.ms > opts.slowLatencyMs)
+      || slotLag > opts.slowSlotLag;
+
+    if (!isBad) {
+      this.consecutiveBadProbes = 0;
+      return;
+    }
+    this.consecutiveBadProbes++;
+    if (this.consecutiveBadProbes < opts.badProbeThreshold) return;
+
+    const now = Date.now();
+    if (now - this.lastFailoverAt < opts.failoverCooldownMs) return;
+
+    // Pick the healthiest alternate: must be ok, must not be the active one,
+    // prefer lowest latency, then highest slot.
+    const candidate = probes
+      .filter((p) => p.ok && p.ep.url !== active.ep.url)
+      .sort((a, b) => (a.ms - b.ms) || (b.slot - a.slot))[0];
+    if (!candidate) return;
+
+    const reason = !active.ok
+      ? 'active endpoint unreachable'
+      : slotLag > opts.slowSlotLag
+        ? `slot lag ${slotLag} > ${opts.slowSlotLag}`
+        : `latency ${active.ms}ms > ${opts.slowLatencyMs}ms`;
+
+    const from = active.ep;
+    if (this.switchTo(candidate.ep.url)) {
+      this.consecutiveBadProbes = 0;
+      this.lastFailoverAt = now;
+      getLogger().warn('rpc-health', `failover: ${from.label} → ${candidate.ep.label} (${reason})`);
+      this.failoverHandler?.(from, candidate.ep, reason);
+    }
   }
 }
 

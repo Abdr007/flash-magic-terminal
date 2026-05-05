@@ -98,6 +98,17 @@ async function main(): Promise<void> {
   // reads, deposits, etc. start using the new RPC immediately).
   rpcManager.setConnectionChangeCallback((conn) => walletManager.setConnection(conn));
 
+  // Auto-failover: start a background health monitor as soon as we know there
+  // is more than one endpoint. Surfaces a one-line notice on the REPL when a
+  // switch happens; trades themselves go through the live `connection` getter
+  // so they see the new endpoint without further plumbing.
+  rpcManager.setFailoverHandler((from, to, reason) => {
+    process.stdout.write(
+      `\n${chalk.yellow('  ⚠ RPC failover')} ${c.muted(`${from.label} → ${to.label}`)} ${c.faint(`(${reason})`)}\n`,
+    );
+  });
+  rpcManager.startHealthMonitor();
+
   // Saved-wallets / first-time-setup flow (parity with bolt-terminal).
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
   const ask = (q: string): Promise<string> =>

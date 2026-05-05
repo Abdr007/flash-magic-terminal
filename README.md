@@ -262,21 +262,20 @@ Probe scripts in [`scripts/`](./scripts) exercise the live ER for OI, prices, ma
 | Trade execution (open / close / reverse / limit / triggers) | ✅ |
 | Free word-order natural-language parser | ✅ |
 | RPC failover (manual) | ✅ via `rpc set / add / remove` |
+| Auto RPC failover on health degradation | ✅ slot-lag + latency probes, 60 s cooldown |
+| State reconciliation on startup | ✅ pulls live state every 60 s + post-trade verify |
+| 24 h volume in monitor (fstats.io + indexer fallback) | ✅ |
+| Pyth schedule-driven market hours | ✅ per [docs.pyth.network](https://docs.pyth.network/price-feeds/core/market-hours) |
 | Signing guard + audit log | ✅ |
 | Strict TS, ESLint, dispatch matrix tests | ✅ |
-| Auto RPC failover on health degradation | 🚧 planned |
-| State reconciliation on startup | 🚧 planned |
-| Volume indexer wired into monitor | 🚧 built, not yet displayed |
 
 ## Roadmap
 
 See [CHANGELOG.md](./CHANGELOG.md) for the running ledger.
 
-- Auto RPC failover on slot-lag / latency degradation
-- Volume indexer wired into the monitor (24 h ER-derived volume per market)
-- Pyth schedule-driven market session detection (replace hardcoded ET-time logic)
 - Plugin loader v2 (community tool packs)
 - Strategy DSL — `if SOL > 200 then close all` style automations
+- Per-market 24 h volume from a Magic V2 indexer once the off-chain feed is published (currently uses fstats V1 numbers as a proxy for overlapping markets)
 
 ## Contributing
 

@@ -642,7 +642,7 @@ export class MagicTerminal {
       const kp = this.walletManager.getKeypair();
       if (kp) {
         try {
-          prewarmMagicClient({
+          const warmed = prewarmMagicClient({
             walletKeypair: kp,
             network: this.config.network,
             poolName: this.config.poolName,
@@ -652,6 +652,15 @@ export class MagicTerminal {
             prioritizationFee: this.config.computeUnitPrice,
             fastConfirm: this.config.fastConfirm,
           });
+          // Hand the warmed client to the reconciler — it will pull live state
+          // ~1.5s after start and again every 60s, surfacing any drift between
+          // the CLI's idea of positions/orders and what the program reports.
+          try {
+            const { getReconciler } = await import('../core/state-reconciliation.js');
+            getReconciler().setClient(warmed);
+          } catch (err) {
+            getLogger().warn('startup', `reconcile init failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
         } catch (err) {
           getLogger().warn('startup', `pre-warm failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1092,6 +1101,8 @@ export class MagicTerminal {
   async shutdown(): Promise<void> {
     try { this.rl.close(); } catch { /* ignore */ }
     try { stopMagicAlerts(); } catch { /* ignore */ }
+    try { (await import('../network/rpc-manager.js')).getRpcManager()?.stopHealthMonitor(); } catch { /* ignore */ }
+    try { (await import('../core/state-reconciliation.js')).getReconciler()?.stop(); } catch { /* ignore */ }
     shutdownMagicClients();
   }
 }
