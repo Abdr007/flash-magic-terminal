@@ -22,7 +22,7 @@ import { formatPrice, formatUsd } from '../utils/format.js';
 import { readMagicHistory, recordMagicTrade } from '../security/magic-history.js';
 import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-health.js';
 import { startMagicAlerts, stopMagicAlerts, getMagicAlerts } from '../monitor/magic-alerts.js';
-import { renderCard, bar, marketHeader, c, DIAMOND, DOT, pad } from '../cli/magic-theme.js';
+import { renderCard, marketHeader, c, DIAMOND, DOT, pad } from '../cli/magic-theme.js';
 
 /** Truncate a long base58 string for display: "5oZL8a…m9KJ". */
 function shortSig(s: string): string {

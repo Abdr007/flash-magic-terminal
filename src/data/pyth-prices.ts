@@ -153,7 +153,7 @@ export class PythPriceService {
     const fmtDay = (i: number) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][((i % 7) + 7) % 7];
 
     const nextWeekday930 = (): string => {
-      let d = (dayIdx === 0 || dayIdx === 6) ? (dayIdx === 6 ? 1 : 0)
+      const d = (dayIdx === 0 || dayIdx === 6) ? (dayIdx === 6 ? 1 : 0)
         : (tzHour < 9 || (tzHour === 9 && tzMinute < 30)) ? 0
         : 1; // tomorrow
       let target = (dayIdx + d) % 7;

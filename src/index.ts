@@ -14,7 +14,6 @@
 import { installConsoleFilter } from './cli/console-filter.js';
 installConsoleFilter();
 
-import { Connection } from '@solana/web3.js';
 import chalk from 'chalk';
 import { createInterface } from 'readline';
 import { loadConfig } from './config/index.js';
