@@ -682,6 +682,96 @@ export const magicDeposit: ToolDefinition = {
  * Withdraw tokens from the vault — 2-step process: queue request via the ER,
  * then settle on L1. Bundled into one CLI command.
  */
+
+/** MagicBlock ER delegation program. A custody owned by this program means
+ *  it's currently delegated to the rollup and L1 settlement (the second step
+ *  of withdraw) cannot run on it — caller will hit Anchor 3007. */
+const ER_DELEGATION_PROGRAM_ID = 'DELeGGvXpWV2fqJUhqcF5ZSYMS4JTLjteaAMARRSaeSh';
+
+/**
+ * Pre-flight: report which custodies are currently L1-withdrawable and which
+ * are delegated to the ER (and thus blocked from withdraw until the protocol
+ * authority commits + undelegates).
+ *
+ * Reads each custody's account owner via getMultipleAccountsInfo and matches
+ * against the Flash program ID (good) or DELeGGv... (delegated, blocked).
+ * No signatures, no fees — purely a read.
+ */
+export const magicWithdrawStatus: ToolDefinition = {
+  name: 'magicWithdrawStatus',
+  description: 'Per-custody withdraw readiness. Reports which custodies are L1-ready vs delegated to ER.',
+  async execute(_params, context): Promise<ToolResult> {
+    const client = buildMagicClient(context);
+    const sdkAny = (client as unknown as { sdk: { l1Connection: import('@solana/web3.js').Connection; programId: PublicKey } }).sdk;
+    const flashProgramId = sdkAny.programId.toBase58();
+
+    const custodies = client.poolConfig.custodies;
+    const targetCustodyByKey = new Map<string, true>();
+    for (const m of client.poolConfig.markets) targetCustodyByKey.set(m.targetCustody.toBase58(), true);
+
+    const keys = custodies.map((cu) => cu.custodyAccount);
+    const infos = await sdkAny.l1Connection.getMultipleAccountsInfo(keys, 'confirmed');
+
+    const balances = await client.getAvailableBalances().catch(() => new Map());
+
+    let readyCount = 0;
+    let delegatedCount = 0;
+    let unknownCount = 0;
+    const rows: Array<{ label: string; value: string }> = [];
+
+    for (let i = 0; i < custodies.length; i++) {
+      const cu = custodies[i];
+      const info = infos[i];
+      const bal = balances.get(cu.symbol);
+      const hasBalance = bal && (bal.deposits > 0 || bal.pendingCredits > 0);
+      let status: string;
+      if (!info) {
+        unknownCount++;
+        status = c.faint('? unreadable');
+      } else if (info.owner.toBase58() === flashProgramId) {
+        readyCount++;
+        status = c.long('● ready');
+      } else if (info.owner.toBase58() === ER_DELEGATION_PROGRAM_ID) {
+        delegatedCount++;
+        status = c.warn('◐ delegated');
+      } else {
+        unknownCount++;
+        status = c.faint(`? owner ${info.owner.toBase58().slice(0, 8)}…`);
+      }
+      const balHint = hasBalance
+        ? c.muted(`  · you hold ${bal!.deposits + bal!.pendingCredits > 0 ? `${(bal!.deposits + bal!.pendingCredits).toFixed(cu.decimals === 6 ? 2 : 6)} ${cu.symbol}` : ''}`)
+        : '';
+      rows.push({ label: cu.symbol, value: `${status}${balHint}` });
+    }
+
+    const summaryParts: string[] = [];
+    if (readyCount > 0) summaryParts.push(c.long(`${readyCount} ready`));
+    if (delegatedCount > 0) summaryParts.push(c.warn(`${delegatedCount} delegated`));
+    if (unknownCount > 0) summaryParts.push(c.faint(`${unknownCount} unknown`));
+
+    rows.push({ label: '', value: '' });
+    rows.push({ label: 'Summary', value: summaryParts.join('  ·  ') });
+    if (delegatedCount > 0) {
+      rows.push({
+        label: '',
+        value: c.faint('delegated custodies will hit Anchor 3007 on withdraw — usually self-resolves in minutes'),
+      });
+    }
+
+    return {
+      success: true,
+      message: renderCard({
+        status: 'Withdraw Status',
+        tone: 'info',
+        subtitle: `${DIAMOND}  ${c.muted(`${custodies.length} custodies · ${client.network}`)}`,
+        rows,
+        columns: 1,
+      }),
+      data: { ready: readyCount, delegated: delegatedCount, unknown: unknownCount },
+    };
+  },
+};
+
 export const magicWithdraw: ToolDefinition = {
   name: 'magicWithdraw',
   description: 'Withdraw from the vault. args: symbol-or-mint, amount (human units OR "max").',
@@ -801,6 +891,28 @@ export const magicOpen: ToolDefinition = {
     }
 
     if (existing) {
+      // Pre-check basket has enough free USDC for the additional collateral.
+      // The program would otherwise accept the tx and fail it on-chain with
+      // InsufficientBalance — the user sees a 'Position Increased' card,
+      // then a watcher message saying the trade didn't land. Better to
+      // refuse upfront with a clear suggestion.
+      try {
+        const balances = await client.getAvailableBalances();
+        const stable = balances.get('USDC')?.available ?? 0;
+        // 1% headroom for fees/oracle drift. Below this we refuse.
+        const headroom = Math.max(0.01, collateral * 0.01);
+        if (Number.isFinite(stable) && stable + headroom < collateral) {
+          const safeMax = Math.max(0, stable - headroom);
+          return {
+            success: false,
+            message:
+              `Cannot increase ${targetMarket} ${targetSide} by $${collateral.toFixed(2)} collateral — ` +
+              `only $${stable.toFixed(2)} USDC is free in the basket. ` +
+              `Try at most $${safeMax.toFixed(2)} or run \`vault\` to see the breakdown.`,
+          };
+        }
+      } catch { /* fail-open: don't block trade if balance read fails */ }
+
       const r = await client.increasePosition(targetMarket, targetSide, sizeUsd, collateral);
       const newSize = existing.sizeUsd + sizeUsd;
       const newColl = existing.collateralUsd + collateral;
@@ -1040,9 +1152,19 @@ export const magicVault: ToolDefinition = {
       };
     }
 
-    // Vault — show ONLY the available (free-to-trade) balance per token.
-    // Earlier versions showed gross deposits + a utilization bar, but that
-    // was confusing when phantom debits / withdraw-pending state appeared.
+    // Vault — show the AVAILABLE balance per token (free-to-trade), plus a
+    // breakdown line when the token has non-trivial pendingCredits or debits.
+    //
+    //   Why the breakdown matters: pendingCredits look like a balance but
+    //   actually represent tokens leaving the basket (e.g. proceeds from a
+    //   closed trade en route to your wallet). Showing them as a single
+    //   "Available" number was confusing — a user who saw "0.000123 BTC" in
+    //   the vault couldn't withdraw it because it was already on its way out.
+    //
+    //   Layout: token row uses the original Available value; if any other
+    //   component is non-zero we render a faint "↳ ..." annotation underneath
+    //   so the basic case (just deposits, nothing pending) reads identically
+    //   to before.
     let totalAvailUsd = 0;
     const rows: Array<{ label: string; value: string }> = [];
     for (const [sym, bal] of balances) {
@@ -1054,6 +1176,20 @@ export const magicVault: ToolDefinition = {
         ? c.primary.bold(isStable ? `$${fmt(bal.available)}` : fmt(bal.available))
         : c.faint(isStable ? '$0.00' : '0.0000');
       rows.push({ label: sym, value });
+
+      // Only annotate when the breakdown would tell a different story than
+      // the headline number. Threshold matches the formatter epsilon so we
+      // don't surface jitter from floating-point arithmetic.
+      const eps = 10 ** -dec / 2;
+      const hasPending = bal.pendingCredits > eps;
+      const hasDebits = bal.debits > eps;
+      if (hasPending || hasDebits) {
+        const parts: string[] = [];
+        parts.push(`UDL ${isStable ? '$' : ''}${fmt(bal.deposits)}`);
+        if (hasPending) parts.push(`pending +${isStable ? '$' : ''}${fmt(bal.pendingCredits)}`);
+        if (hasDebits) parts.push(`debits −${isStable ? '$' : ''}${fmt(bal.debits)}`);
+        rows.push({ label: '', value: c.faint(`↳ ${parts.join(' · ')}`) });
+      }
     }
     rows.push({ label: '', value: '' });
     rows.push({
@@ -2188,6 +2324,7 @@ export const magicTools: ToolDefinition[] = [
   magicSetup,
   magicDeposit,
   magicWithdraw,
+  magicWithdrawStatus,
   magicOpen,
   magicClose,
   magicAddCollateral,

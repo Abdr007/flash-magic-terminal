@@ -493,6 +493,12 @@ export function interpretCommand(rawInput: string, _config?: MagicConfig): Parse
     }
   }
   {
+    // `withdraw status` — pre-flight check, no signing.
+    if (/^withdraw\s+status$/.test(lower)) {
+      return { alias: 'withdraw-status', params: {} };
+    }
+  }
+  {
     // `withdraw 25 USDC` / `withdraw $25 USDC`
     const m = lower.match(/^withdraw\s+\$?(\d+(?:\.\d+)?)\s+([a-z]+)$/);
     if (m) {
