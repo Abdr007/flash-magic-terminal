@@ -1,12 +1,14 @@
 <div align="center">
 
 <pre>
-░█▀▀░█░░░█▀█░█▀▀░█░█░░░█▄█░█▀█░█▀▀░▀█▀░█▀▀
-░█▀▀░█░░░█▀█░▀▀█░█▀█░░░█░█░█▀█░█░█░░█░░█░░
-░▀░░░▀▀▀░▀░▀░▀▀▀░▀░▀░░░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
+███████╗██╗      █████╗ ███████╗██╗  ██╗    ███╗   ███╗ █████╗  ██████╗ ██╗ ██████╗
+██╔════╝██║     ██╔══██╗██╔════╝██║  ██║    ████╗ ████║██╔══██╗██╔════╝ ██║██╔════╝
+█████╗  ██║     ███████║███████╗███████║    ██╔████╔██║███████║██║  ███╗██║██║
+██╔══╝  ██║     ██╔══██║╚════██║██╔══██║    ██║╚██╔╝██║██╔══██║██║   ██║██║██║
+██║     ███████╗██║  ██║███████║██║  ██║    ██║ ╚═╝ ██║██║  ██║╚██████╔╝██║╚██████╗
+╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝    ╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═╝ ╚═════╝
 
-       ▓▒░  T E R M I N A L  ░▒▓
-              v 0 . 1 — m a i n n e t
+                ◆  T E R M I N A L  ◆   v0.1 · mainnet-beta
 </pre>
 
 ### `>>` SUB-SECOND PERPETUALS · ON-CHAIN · ZERO-LATENCY-FEEL `<<`
@@ -22,17 +24,15 @@ A Bloomberg-grade trading terminal for **[Flash Magic Trade](https://beta.flash.
 [![Pyth](https://img.shields.io/badge/Pyth-Hermes-E6007A?style=flat-square)](https://pyth.network)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](./CONTRIBUTING.md)
 
-[ **Install** ](#-install) · [ **Quickstart** ](#-quickstart) · [ **Commands** ](#-command-reference) · [ **Architecture** ](#-architecture) · [ **Performance** ](#-performance) · [ **Security** ](#-safety--security) · [ **Contributing** ](./CONTRIBUTING.md)
+[ **Install** ](#install) · [ **Quickstart** ](#quickstart) · [ **Commands** ](#command-reference) · [ **Architecture** ](#architecture) · [ **Performance** ](#performance) · [ **Security** ](#safety--security) · [ **Contributing** ](./CONTRIBUTING.md)
 
-```
-█▓▒░  Trading from the cursor. The chart, the book, and the trigger — one blinking line.  ░▒▓█
-```
+> *Trading from the cursor. The chart, the book, and the trigger — one blinking line.*
 
 </div>
 
 ---
 
-## ░ Why this exists
+## Why this exists
 
 Trading perps from a web UI is fine — until you want **speed, scriptability, and signal density**. Flash Magic Terminal is a single-binary CLI that:
 
@@ -46,7 +46,7 @@ Trading perps from a web UI is fine — until you want **speed, scriptability, a
 
 Everything a power user wants from a serious trading desk — without leaving the prompt.
 
-## ░ Install
+## Install
 
 ```bash
 git clone https://github.com/Abdr007/flash-magic-terminal.git
@@ -62,13 +62,13 @@ magic
 
 > Requires **Node 22+**. Tested on macOS and Linux.
 
-## ░ First-run flow
+## First-run flow
 
 1. **Wallet picker** — pick a saved wallet, import a keypair file, or create a new one. Keypairs live in `~/.config/solana/<name>.json` with mode `0600`. The CLI never copies key material across files.
 2. **Connect** — banner shows network · pool · program · router · wallet.
 3. **Trade**.
 
-## ░ Quickstart
+## Quickstart
 
 ```
 flash › account                       # Flash Account vs wallet, side-by-side
@@ -79,7 +79,7 @@ flash › close sol long                # close it
 flash › withdraw USDC 50              # pull back to wallet
 ```
 
-## ░ Command reference
+## Command reference
 
 ### Trading
 
@@ -161,7 +161,7 @@ inspect                 # pool, program, custodies, delegation summary
 verify                  # CLI ↔ on-chain parity audit
 ```
 
-## ░ Architecture
+## Architecture
 
 ```
                   ┌────────────────┐
@@ -209,7 +209,7 @@ verify                  # CLI ↔ on-chain parity audit
 | `src/wallet/walletManager.ts` | Keypair loading, idle-timeout disconnect, balance reads |
 | `src/security/signing-guard.ts` | Rate limits + max-trade caps + audit log |
 
-## ░ Configuration
+## Configuration
 
 Precedence: **env vars > `~/.magic/config.json` > defaults**.
 
@@ -223,7 +223,7 @@ SESSION_TIMEOUT_MS=0   # disable wallet idle-disconnect entirely
 
 The `rpc` subcommands write directly to `~/.magic/config.json`.
 
-## ░ Performance
+## Performance
 
 | Operation | Typical |
 |---|---|
@@ -239,7 +239,7 @@ Hot-path optimisations:
 - ER router health-pinged in background
 - `skipConfirm` on submit; background watcher surfaces real on-chain errors within ~2 s
 
-## ░ Safety & security
+## Safety & security
 
 - **Signing guard** (`src/security/signing-guard.ts`): max collateral, max leverage, max position size, max trades/minute, min inter-trade delay
 - **Trade-side mutex** prevents concurrent submission
@@ -250,7 +250,7 @@ Hot-path optimisations:
 
 See [SECURITY.md](./SECURITY.md) for the full policy and disclosure process.
 
-## ░ Testing
+## Testing
 
 ```bash
 npm test               # 116-case dispatch matrix (parser → schema)
@@ -262,7 +262,7 @@ The dispatch matrix covers free word order, greetings, number words, typo correc
 
 Probe scripts in [`scripts/`](./scripts) exercise the live ER for OI, prices, market status, trade gates.
 
-## ░ Production readiness
+## Production readiness
 
 | Feature | State |
 |---|---|
@@ -275,27 +275,27 @@ Probe scripts in [`scripts/`](./scripts) exercise the live ER for OI, prices, ma
 | State reconciliation on startup | 🚧 planned |
 | Volume indexer wired into monitor | 🚧 built, not yet displayed |
 
-## ░ Roadmap
+## Roadmap
 
 See [CHANGELOG.md](./CHANGELOG.md) for the running ledger.
 
-- ▣ Auto RPC failover on slot-lag / latency degradation
-- ▣ Volume indexer wired into the monitor (24 h ER-derived volume per market)
-- ▣ Pyth schedule-driven market session detection (replace hardcoded ET-time logic)
-- ▣ Plugin loader v2 (community tool packs)
-- ▣ Strategy DSL — `if SOL > 200 then close all` style automations
+- Auto RPC failover on slot-lag / latency degradation
+- Volume indexer wired into the monitor (24 h ER-derived volume per market)
+- Pyth schedule-driven market session detection (replace hardcoded ET-time logic)
+- Plugin loader v2 (community tool packs)
+- Strategy DSL — `if SOL > 200 then close all` style automations
 
-## ░ Contributing
+## Contributing
 
 PRs welcome. Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the workflow, coding conventions, and how to run the dispatch matrix locally.
 
 By participating you agree to the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
-## ░ License
+## License
 
 MIT — see [LICENSE](./LICENSE).
 
-## ░ Acknowledgements
+## Acknowledgements
 
 - [Flash Trade](https://flash.trade) — protocol
 - [MagicBlock](https://www.magicblock.gg) — ephemeral rollups powering sub-second confirms
@@ -305,11 +305,8 @@ MIT — see [LICENSE](./LICENSE).
 
 <div align="center">
 
-```
-▓▒░  Built for traders who want the chart, the book, and the trigger pipeline  ░▒▓
-▓▒░  in one blinking cursor.                                                   ░▒▓
-```
+> *Built for traders who want the chart, the book, and the trigger pipeline in **one blinking cursor**.*
 
-<sub>◆  m a g i c   t e r m i n a l  ◆</sub>
+<sub>◆  flash magic terminal  ◆</sub>
 
 </div>
