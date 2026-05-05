@@ -97,8 +97,27 @@ class FstatsVolumeService {
       if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
         throw new Error('fstats response too large');
       }
-      const text = await res.text();
-      if (text.length > MAX_RESPONSE_BYTES) throw new Error('fstats response too large');
+      // Stream-read with a hard byte cap so a server that lies about (or
+      // omits) Content-Length cannot make us OOM. Aborts via the same
+      // controller as the timeout — closes the socket as soon as we hit cap.
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error('fstats response has no body');
+      const decoder = new TextDecoder();
+      let received = 0;
+      let text = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          received += value.byteLength;
+          if (received > MAX_RESPONSE_BYTES) {
+            controller.abort();
+            throw new Error('fstats response exceeded cap');
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
       const json = JSON.parse(text) as FstatsByMarketResponse;
       return { volumes: aggregate(json.data ?? []), fetchedAt: Date.now() };
     } finally {

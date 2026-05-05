@@ -425,7 +425,9 @@ export class PythPriceService {
     const id = this.feedIdByTicker.get(ticker);
     if (!id) return { open: true, staleSeconds: -1 };
     try {
-      const res = await fetch(`${HERMES}/v2/updates/price/latest?ids[]=${id}`);
+      const res = await fetch(`${HERMES}/v2/updates/price/latest?ids[]=${id}`, {
+        signal: AbortSignal.timeout(3_000),
+      });
       if (!res.ok) return { open: true, staleSeconds: -1 };
       const payload = (await res.json()) as { parsed?: Array<{ price: { publish_time?: number } }> };
       const pt = payload.parsed?.[0]?.price?.publish_time ?? 0;
@@ -445,7 +447,9 @@ export class PythPriceService {
     if (this.initPromise) return this.initPromise;
     this.initPromise = (async () => {
       try {
-        const res = await fetch(`${HERMES}/v2/price_feeds`);
+        const res = await fetch(`${HERMES}/v2/price_feeds`, {
+          signal: AbortSignal.timeout(10_000),
+        });
         if (!res.ok) throw new Error(`feed registry: ${res.status}`);
         const feeds = (await res.json()) as HermesFeed[];
         for (const f of feeds) {
@@ -481,7 +485,7 @@ export class PythPriceService {
     if (ids.length === 0) return new Map();
 
     const url = `${HERMES}/v2/updates/price/latest?` + ids.map((id) => `ids[]=${id}`).join('&');
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
     if (!res.ok) throw new Error(`hermes prices: ${res.status}`);
     const payload = (await res.json()) as { parsed?: Array<{ id: string; price: HermesPriceUpdate['price'] & { publish_time?: number } }> };
 
@@ -491,7 +495,10 @@ export class PythPriceService {
       if (!ticker) continue;
       const expo = p.price.expo;
       const raw = Number(p.price.price);
-      if (!Number.isFinite(raw)) continue;
+      if (!Number.isFinite(raw) || !Number.isFinite(expo)) continue;
+      // Pyth exponents are typically -8 to -2; bound to a sane range so a
+      // hostile / corrupted response can't produce Infinity/0 silently.
+      if (expo < -18 || expo > 0) continue;
       const px = raw * Math.pow(10, expo);
       if (Number.isFinite(px) && px > 0) {
         out.set(ticker, { price: px, publishTime: p.price.publish_time ?? 0 });
@@ -515,20 +522,34 @@ export class PythPriceService {
       `${BENCHMARKS}/v1/shims/tradingview/history?symbol=${encodeURIComponent(ticker)}` +
       `&resolution=D&from=${now - 2 * ONE_DAY_S}&to=${now}`;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return null;
       const data = (await res.json()) as BenchmarkResponse;
-      if (data.s !== 'ok' || !data.c?.length) return null;
+      if (data.s !== 'ok' || !data.c?.length || !data.t?.length) return null;
       // Pick the close of the candle whose timestamp is closest to but ≤ now-24h.
       const target = now - ONE_DAY_S;
+      const ts = data.t;
+      const closes = data.c;
       let best = -1;
-      for (let i = 0; i < (data.t?.length ?? 0); i++) {
-        if ((data.t![i] ?? 0) <= target) best = i;
+      // Defensive: parallel-array access. If `ts` is sparse (missing index)
+      // we treat that entry as 0 — strictly less than any positive `target`,
+      // so it'll be picked only if it's the very first match, which is fine.
+      for (let i = 0; i < ts.length && i < closes.length; i++) {
+        const t = Number(ts[i] ?? 0);
+        if (!Number.isFinite(t)) continue;
+        if (t <= target) best = i;
         else break;
       }
       const idx = best >= 0 ? best : 0;
-      const priceAgo = data.c[idx];
+      const priceAgo = Number(closes[idx]);
       if (!Number.isFinite(priceAgo) || priceAgo <= 0) return null;
+      // Bound the history cache so a long-running monitor doesn't grow it
+      // unboundedly across the full Pyth feed registry. 500 entries is enough
+      // for every market we actually trade, with headroom.
+      if (this.historyCache.size >= 500) {
+        const oldest = this.historyCache.keys().next().value;
+        if (oldest !== undefined) this.historyCache.delete(oldest);
+      }
       this.historyCache.set(ticker, { priceAgo, fetchedAt: Date.now() });
       return priceAgo;
     } catch {

@@ -186,10 +186,19 @@ export class SigningGuard {
     }
   }
 
+  /** Has the user been warned that the audit log is failing? */
+  private auditWriteFailed = false;
+
   /**
    * Append an audit-log line. Never logs key material, sigs, or raw txs.
    * The fs append is dispatched off the hot path via `setImmediate` so the
    * trade RPC isn't waiting on disk before returning the user their card.
+   *
+   * If the audit log can't be written (permissions, full disk, …), surface
+   * a one-time stderr warning so the user can investigate. After that, fail
+   * silently — we don't want to spam every trade. The trade itself is NOT
+   * blocked: blocking trading on log-failure would be a worse outcome than
+   * silently losing audit history.
    */
   logAudit(entry: SigningAuditEntry): void {
     const line = JSON.stringify(entry) + '\n';
@@ -208,8 +217,15 @@ export class SigningGuard {
           }
         }
         appendFileSync(this.config.auditLogPath, line);
-      } catch {
-        /* best-effort */
+        this.auditWriteFailed = false;
+      } catch (err) {
+        if (!this.auditWriteFailed) {
+          this.auditWriteFailed = true;
+          process.stderr.write(
+            `signing-audit log write failed (${(err as Error).message}). ` +
+            `subsequent audit failures will be silent. check ${this.config.auditLogPath}\n`,
+          );
+        }
       }
     });
   }

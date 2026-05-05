@@ -151,16 +151,33 @@ export class VolumeIndexer {
     };
   }
 
+  private appendFailures = 0;
+  private static readonly MAX_APPEND_FAILURES = 10;
+
   private record(ev: VolumeEvent): void {
     this.events.push(ev);
+    if (this.appendFailures >= VolumeIndexer.MAX_APPEND_FAILURES) {
+      // Disk persistence is dead — keep accumulating in memory only so the
+      // monitor stays accurate, but stop hammering the FS.
+      return;
+    }
     try {
       // Bound the log file: if it's too big, compact before append.
       if (existsSync(this.logFilePath) && statSync(this.logFilePath).size > MAX_FILE_BYTES) {
         this.compact();
       }
       appendFileSync(this.logFilePath, JSON.stringify(ev) + '\n');
+      this.appendFailures = 0;
     } catch (err) {
-      getLogger().debug('volume-indexer', `append failed: ${(err as Error).message}`);
+      this.appendFailures++;
+      if (this.appendFailures === VolumeIndexer.MAX_APPEND_FAILURES) {
+        getLogger().warn(
+          'volume-indexer',
+          `disabling jsonl persistence after ${VolumeIndexer.MAX_APPEND_FAILURES} consecutive write failures: ${(err as Error).message}`,
+        );
+      } else {
+        getLogger().debug('volume-indexer', `append failed: ${(err as Error).message}`);
+      }
     }
   }
 

@@ -54,7 +54,9 @@ class StateReconciler {
     if (!client && this.timer) this.stop();
     if (client) {
       // Defer the first run so we don't compete with banner / pre-warm.
-      setTimeout(() => { this.reconcile().catch(() => { /* swallow */ }); }, FIRST_DELAY_MS);
+      // .unref() so a fast-exiting REPL isn't held open by the deferred call.
+      const t = setTimeout(() => { this.reconcile().catch(() => { /* swallow */ }); }, FIRST_DELAY_MS);
+      t.unref?.();
     }
   }
 

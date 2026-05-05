@@ -155,6 +155,8 @@ export class MagicAlertMonitor {
     const pct = (distance * 100).toFixed(1);
     const text = `${emoji} Magic ${level}: ${market} ${side} — distance to liq ${pct}% (mark $${mark.toFixed(4)}, liq $${liq.toFixed(4)})`;
 
+    // Webhook fetches MUST time out — without a deadline a hanging webhook
+    // would stall the alert loop, which runs on the trade hot path's tick.
     if (this.telegram) {
       try {
         const url = `https://api.telegram.org/bot${this.telegram.botToken}/sendMessage`;
@@ -162,6 +164,7 @@ export class MagicAlertMonitor {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ chat_id: this.telegram.chatId, text }),
+          signal: AbortSignal.timeout(5_000),
         });
       } catch (err) {
         log.warn('magic-alerts', `telegram send failed: ${(err as Error).message}`);
@@ -173,6 +176,7 @@ export class MagicAlertMonitor {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ content: text }),
+          signal: AbortSignal.timeout(5_000),
         });
       } catch (err) {
         log.warn('magic-alerts', `discord send failed: ${(err as Error).message}`);

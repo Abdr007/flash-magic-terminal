@@ -215,11 +215,18 @@ export class RpcManager {
       }),
     );
 
-    const bestSlot = Math.max(0, ...probes.filter((p) => p.ok).map((p) => p.slot));
+    const okProbes = probes.filter((p) => p.ok);
+    // If nothing came back, there's no candidate to fail over to anyway —
+    // skip the round entirely. (Without this, the consecutiveBadProbes
+    // counter would still climb on a flapping network and surface a
+    // failover decision later when we recover.)
+    if (okProbes.length === 0) return;
+    const bestSlot = Math.max(...okProbes.map((p) => p.slot));
     const active = probes.find((p) => p.ep.url === this.activeEndpoint.url);
     if (!active) return;
 
-    const slotLag = active.ok && bestSlot > 0 ? bestSlot - active.slot : 0;
+    // Only meaningful to compute lag when the active probe came back.
+    const slotLag = active.ok ? Math.max(0, bestSlot - active.slot) : 0;
     const isBad = !active.ok
       || (active.ms > 0 && active.ms > opts.slowLatencyMs)
       || slotLag > opts.slowSlotLag;

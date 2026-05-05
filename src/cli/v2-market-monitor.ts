@@ -113,8 +113,20 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
   const wasRaw = process.stdin.isRaw;
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.resume();
+  // Hard restore-on-failure: if anything between here and the cleanup-handler
+  // registration throws, we'd otherwise leak the terminal in raw + alt-screen
+  // mode. Wire a process-level listener that fires on crash and unwires once
+  // the monitor either exits cleanly or registers its own cleanup.
+  let altScreenEntered = false;
+  const emergencyRestore = (): void => {
+    try { if (altScreenEntered) renderer.leaveAltScreen(); } catch { /* ignore */ }
+    try { renderer.reset(); } catch { /* ignore */ }
+    try { if (process.stdin.isTTY) process.stdin.setRawMode(wasRaw ?? false); } catch { /* ignore */ }
+  };
+  const onUncaught = (): void => emergencyRestore();
+  process.once('uncaughtException', onUncaught);
   await new Promise<void>((resolve) => {
-    const drain = () => { /* discard */ };
+    const drain = (): void => { /* discard */ };
     process.stdin.on('data', drain);
     setTimeout(() => {
       process.stdin.removeListener('data', drain);
@@ -543,6 +555,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
 
   // ─── STEP 2: enter alt-screen + loading frame ─────────────────
   renderer.enterAltScreen();
+  altScreenEntered = true;
   renderer.clear();
   renderer.render(['', `  ${c.teal.bold('FLASH MAGIC — MARKET MONITOR')}`, '', c.faint('  Loading market data via Pyth…'), '']);
 
@@ -564,14 +577,22 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
   telemetry.renderTimeMs = Math.round(performance.now() - renderStart0);
 
   // ─── STEP 4: refresh loop ─────────────────────────────────────
-  let refreshInProgress = false;
+  // Coalesce concurrent ticks: `inFlight` is the actual pending fetchData
+  // promise (if any). The Promise.race timeout below abandons late results,
+  // but the inner promise stays alive — and we keep `inFlight` set to it
+  // until it actually resolves. That way a hung Pyth/ER call can't spawn a
+  // pile of concurrent fetches at 1 Hz.
+  let inFlight: Promise<MarketRow[]> | null = null;
   const interval = setInterval(async () => {
-    if (!running || refreshInProgress) return;
-    refreshInProgress = true;
+    if (!running || inFlight) return;
+    const fetchPromise = fetchData();
+    inFlight = fetchPromise;
+    // Clear `inFlight` only when the underlying fetch actually settles.
+    fetchPromise.finally(() => { if (inFlight === fetchPromise) inFlight = null; });
     try {
       const rows = await Promise.race([
-        fetchData(),
-        new Promise<MarketRow[]>((_, reject) => setTimeout(() => reject(new Error('refresh timeout')), 8_000)),
+        fetchPromise,
+        new Promise<MarketRow[]>((_, reject) => setTimeout(() => reject(new Error('refresh timeout')), 4_000)),
       ]);
       if (!running) return;
       const renderStart = performance.now();
@@ -579,9 +600,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       if (renderer.hasChanged(frame)) renderer.render(frame);
       telemetry.renderTimeMs = Math.round(performance.now() - renderStart);
     } catch {
-      /* skip; keep last good frame */
-    } finally {
-      refreshInProgress = false;
+      /* skip; keep last good frame. inFlight is cleared by the finally on the inner promise. */
     }
   }, REFRESH_MS);
 
@@ -591,6 +610,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     const cleanup = () => {
       if (exited) return;
       exited = true;
+      process.removeListener('uncaughtException', onUncaught);
       process.stdin.removeListener('data', onKey);
       process.stdin.removeListener('error', onStdinError);
       process.stdin.removeListener('end', onStdinEnd);
