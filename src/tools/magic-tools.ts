@@ -147,6 +147,14 @@ export function buildMagicClient(context: ToolContext): MagicTradeClient {
     fastConfirm: context.config.fastConfirm,
   });
   _magicClientCache.set(cacheKey, client);
+  // Re-attach the reconciler whenever a fresh client is built. setClient is
+  // idempotent for the same instance, so this is safe to call on every
+  // dispatch — but it covers the wallet-switch path (where the prior client
+  // was torn down and the reconciler reference nulled out) without needing
+  // a separate hook.
+  void import('../core/state-reconciliation.js')
+    .then((m) => m.getReconciler().setClient(client))
+    .catch(() => { /* best-effort */ });
   return client;
 }
 

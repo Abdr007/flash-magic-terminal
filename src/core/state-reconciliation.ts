@@ -45,8 +45,13 @@ class StateReconciler {
   private inflight: Promise<ReconcileSnapshot | null> | null = null;
   private firstReconcileDone = false;
 
-  /** Set or replace the active client. Triggers an immediate reconcile. */
+  /**
+   * Set or replace the active client. Idempotent for the same instance — the
+   * tool-dispatch hot path may re-call this on every command, and we don't
+   * want to reset the snapshot or re-trigger a reconcile each time.
+   */
   setClient(client: MagicTradeClient | null): void {
+    if (this.client === client) return;
     this.client = client;
     this.firstReconcileDone = false;
     this.lastSnapshot = null;

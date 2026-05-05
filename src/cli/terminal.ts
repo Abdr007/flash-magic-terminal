@@ -914,6 +914,13 @@ export class MagicTerminal {
         store.setDefault(match);
         updateLastWallet(match);
         shutdownMagicClients();
+        // Drop the reconciler's reference to the prior wallet's client so it
+        // doesn't keep pulling positions for the wrong account in the
+        // background. The next trade pre-warms a fresh client and a new
+        // reconciler attachment will be installed there.
+        try {
+          (await import('../core/state-reconciliation.js')).getReconciler().setClient(null);
+        } catch { /* ignore */ }
         process.stdout.write(`  ${c.long('✔')} ${c.primary('Switched to')} ${c.primary.bold(match)}  ${c.muted(shortAddress(info.address))}\n`);
       } catch (err) {
         process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);

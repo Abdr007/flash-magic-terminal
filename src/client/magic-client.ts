@@ -63,7 +63,6 @@ const USD_POWER = 10 ** USD_DECIMALS;
 
 /** Soft cap on simultaneous trade locks per session. */
 const MAX_ACTIVE_TRADES = 32;
-/** Recent-trade signature dedupe TTL. */
 
 /**
  * Thrown when an SDK-side op isn't yet exposed via the FlashEdge wrapper.
@@ -174,10 +173,8 @@ export class MagicTradeClient {
   private static readonly ORACLE_REFRESH_MS = 1000;
   private static readonly ORACLE_MAX_AGE_MS = 3000;
 
-  /** Per-market mutex (key: `MARKET:SIDE`). */
+  /** Per-market mutex (key: `MARKET:SIDE`). Each entry is an in-flight trade. */
   private readonly activeTrades = new Set<string>();
-
-  /** Recent tx signature cache for idempotent retry. Key: `OP:MARKET:SIDE`. */
 
   constructor(opts: MagicTradeClientOptions) {
     this.wallet = opts.wallet;
@@ -973,8 +970,20 @@ export class MagicTradeClient {
     //
     // Pre-check by reading the basket. If atomic is unsafe, fall back to the
     // two-tx flipPosition — slower (~1.5s) but always lands.
+    //
+    // The try/catch around the BALANCE READ is narrow on purpose: a balance
+    // read failure is a recoverable hint (we just attempt atomic anyway), but
+    // a `flipPosition` failure must NOT be swallowed — it would silently
+    // leave the user half-reversed (closed but not reopened). flipPosition
+    // is therefore awaited OUTSIDE the catch.
+    let balances: Awaited<ReturnType<typeof this.getAvailableBalances>> | null = null;
     try {
-      const balances = await this.getAvailableBalances();
+      balances = await this.getAvailableBalances();
+    } catch (err) {
+      log.debug('magic-client', `reverse pre-check failed (${(err as Error).message}); attempting atomic`);
+      balances = null;
+    }
+    if (balances) {
       const stableAvail = balances.get('USDC')?.available ?? 0;
       if (stableAvail < collateralAmount) {
         log.info(
@@ -982,6 +991,8 @@ export class MagicTradeClient {
           `reverse: atomic unsafe (avail=$${stableAvail.toFixed(2)} < coll=$${collateralAmount}), ` +
           `falling back to two-tx flip`,
         );
+        // flipPosition is awaited bare — any error propagates so the caller
+        // sees the actual cause (auth, rate-limit, on-chain reject, …).
         const flip = await this.flipPosition(market, currentSide, collateralAmount, leverage);
         const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
         const oraclePrice = this.cachedOraclePrice(targetSymbol)
@@ -1000,9 +1011,6 @@ export class MagicTradeClient {
           sizeUsd,
         };
       }
-    } catch (err) {
-      log.debug('magic-client', `reverse pre-check failed (${(err as Error).message}); attempting atomic`);
-      // Fall through to atomic — pre-check failure shouldn't block the trade.
     }
 
     const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
@@ -2093,7 +2101,15 @@ export class MagicTradeClient {
 /** ContractOraclePrice → JS number (price × 10^exponent). */
 function priceToNumber(p: { price: BN; exponent: number } | undefined): number {
   if (!p) return 0;
-  return Number(p.price) * Math.pow(10, p.exponent);
+  // Pyth raw prices fit comfortably in JS Number for any plausible asset
+  // (BTC at $100k with expo=-8 is 1e13 — well under 2^53). Defensively
+  // detect the impossible case so a corrupted account read can't silently
+  // produce a precision-truncated price that would then size a trade.
+  const raw = Number(p.price.toString());
+  if (!Number.isFinite(raw) || raw > Number.MAX_SAFE_INTEGER) return 0;
+  if (!Number.isFinite(p.exponent) || p.exponent > 0 || p.exponent < -18) return 0;
+  const result = raw * Math.pow(10, p.exponent);
+  return Number.isFinite(result) ? result : 0;
 }
 
 /**
