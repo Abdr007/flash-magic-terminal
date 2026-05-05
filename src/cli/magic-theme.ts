@@ -128,7 +128,7 @@ export interface CardOpts {
   status: string;
   subtitle?: string;
   rows: KV[];
-  sig?: string;
+  /** Explorer URL for the tx (rendered as `→ <url>` under the card). */
   url?: string;
   latencyMs?: number;
   tone?: Tone;

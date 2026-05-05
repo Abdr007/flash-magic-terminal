@@ -24,11 +24,6 @@ import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-he
 import { startMagicAlerts, stopMagicAlerts, getMagicAlerts } from '../monitor/magic-alerts.js';
 import { renderCard, marketHeader, c, DIAMOND, DOT, pad } from '../cli/magic-theme.js';
 
-/** Truncate a long base58 string for display: "5oZL8a…m9KJ". */
-function shortSig(s: string): string {
-  return s.length > 16 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s;
-}
-
 /** USDC mints — mainnet vs devnet test stable. */
 const USDC_MINT_MAINNET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const USDC_MINT_DEVNET = 'Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr';
@@ -689,12 +684,16 @@ export const magicDeposit: ToolDefinition = {
  */
 export const magicWithdraw: ToolDefinition = {
   name: 'magicWithdraw',
-  description: 'Withdraw from the vault. args: symbol-or-mint, amount (human units).',
-  parameters: z.object({ token: z.string(), amount: z.number().positive() }),
+  description: 'Withdraw from the vault. args: symbol-or-mint, amount (human units OR "max").',
+  parameters: z.object({
+    token: z.string(),
+    // Accept either a positive number (human units) or the literal "max" to
+    // pull the full available basket balance.
+    amount: z.union([z.number().positive(), z.literal('max')]),
+  }),
   async execute(params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
     const tokenArg = String(params.token);
-    const amountHuman = params.amount as number;
 
     let mintPk: PublicKey;
     let decimals: number;
@@ -718,6 +717,27 @@ export const magicWithdraw: ToolDefinition = {
       symbol = resolved.symbol;
     }
 
+    // Resolve "max" → live available balance. We round DOWN to the dust
+    // boundary at the token's native decimals so the on-chain raw amount is
+    // safely ≤ available; otherwise a tiny rounding-up could push the
+    // withdraw past the basket's free balance and trip InsufficientAvailable.
+    let amountHuman: number;
+    if (params.amount === 'max') {
+      const balances = await client.getAvailableBalances();
+      const avail = balances.get(symbol)?.available ?? 0;
+      if (!Number.isFinite(avail) || avail <= 0) {
+        return { success: false, message: `No ${symbol} available to withdraw (balance is 0).` };
+      }
+      // Round down at token-decimal granularity to dodge float drift.
+      const tickSize = 10 ** -decimals;
+      amountHuman = Math.floor(avail / tickSize) * tickSize;
+      if (amountHuman <= 0) {
+        return { success: false, message: `Available ${symbol} (${avail}) is below the minimum withdrawable unit.` };
+      }
+    } else {
+      amountHuman = params.amount as number;
+    }
+
     const amountRaw = BigInt(Math.floor(amountHuman * 10 ** decimals));
     const result = await client.withdraw(mintPk, amountRaw);
     return {
@@ -729,8 +749,8 @@ export const magicWithdraw: ToolDefinition = {
         `  Token:             ${chalk.cyan(symbol)}`,
         `  Amount:            ${amountHuman} ${symbol}`,
         `  Mint:              ${mintPk.toBase58()}`,
-        `  Request TX: ${chalk.dim(shortSig(result.requestSig))}  ${chalk.dim(solscanTx(result.requestSig, client.network))}`,
-        `  Settle  TX: ${chalk.dim(shortSig(result.settleSig))}  ${chalk.dim(solscanTx(result.settleSig, client.network))}`,
+        `  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`,
+        `  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`,
         '',
       ].join('\n'),
       txSignature: result.settleSig,
@@ -855,7 +875,6 @@ export const magicOpen: ToolDefinition = {
         tone: 'open',
         subtitle: marketHeader(targetMarket, String(params.side), leverage),
         rows,
-        sig: shortSig(result.txSignature),
         url: solscanTx(result.txSignature, client.network),
       }),
       txSignature: result.txSignature,
@@ -885,7 +904,6 @@ export const magicClose: ToolDefinition = {
       tone: 'close',
       subtitle: marketHeader(String(params.market), String(params.side)),
       rows: [{ label: 'PnL', value: chalk.bold(pnlColor(formatUsd(result.pnl))) }],
-      sig: shortSig(result.txSignature),
       url: solscanTx(result.txSignature, client.network),
     });
     return {
@@ -1690,7 +1708,7 @@ export const magicCancelLimit: ToolDefinition = {
     const r = await client.cancelLimit(params.market as string, params.side as TradeSide, params.orderId as number);
     return {
       success: true,
-      message: `✓ Cancelled limit order #${params.orderId}\n  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+      message: `✓ Cancelled limit order #${params.orderId}\n  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
       txSignature: r.txSignature,
     };
   },
@@ -1750,7 +1768,7 @@ export const magicCancelTrigger: ToolDefinition = {
     const label = params.isStopLoss ? 'stop-loss' : 'take-profit';
     return {
       success: true,
-      message: `✓ Cancelled ${label} #${orderId} on ${market}\n  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+      message: `✓ Cancelled ${label} #${orderId} on ${market}\n  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
       txSignature: r.txSignature,
     };
   },
@@ -1779,7 +1797,7 @@ export const magicLiquidate: ToolDefinition = {
         chalk.dim('  ─────────────────'),
         `  Owner:    ${chalk.dim(String(params.positionOwner).slice(0, 8) + '…')}`,
         `  Market:   ${chalk.cyan(String(params.market).toUpperCase())} ${chalk.bold(String(params.side))}`,
-        `  TX: ${chalk.dim(shortSig(r.txSignature))}  ${chalk.dim(solscanTx(r.txSignature, client.network))}`,
+        `  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
         '',
       ].join('\n'),
       txSignature: r.txSignature,
@@ -1941,7 +1959,7 @@ export const magicSettle: ToolDefinition = {
           '',
           chalk.green(`  Settled ${symbol}`),
           chalk.dim('  ─────────────────'),
-          `  TX: ${chalk.dim(shortSig(sig))}  ${chalk.dim(solscanTx(sig, client.network))}`,
+          `  ${c.cyan('→')} ${c.muted(solscanTx(sig, client.network))}`,
           '',
         ].join('\n'),
         txSignature: sig,
@@ -1953,7 +1971,7 @@ export const magicSettle: ToolDefinition = {
     }
     const lines = ['', chalk.green('  Settle Complete'), chalk.dim('  ─────────────────')];
     for (const r of results) {
-      if (r.sig) lines.push(`  ${chalk.cyan(r.symbol.padEnd(6))} ${chalk.dim(shortSig(r.sig))}  ${chalk.dim(solscanTx(r.sig, client.network))}`);
+      if (r.sig) lines.push(`  ${chalk.cyan(r.symbol.padEnd(6))} ${c.muted(solscanTx(r.sig, client.network))}`);
       else lines.push(`  ${chalk.red(r.symbol.padEnd(6))} ${chalk.red('failed:')} ${r.err}`);
     }
     lines.push('');

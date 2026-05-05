@@ -493,6 +493,7 @@ export function interpretCommand(rawInput: string, _config?: MagicConfig): Parse
     }
   }
   {
+    // `withdraw 25 USDC` / `withdraw $25 USDC`
     const m = lower.match(/^withdraw\s+\$?(\d+(?:\.\d+)?)\s+([a-z]+)$/);
     if (m) {
       const token = m[2].toUpperCase();
@@ -500,10 +501,28 @@ export function interpretCommand(rawInput: string, _config?: MagicConfig): Parse
     }
   }
   {
+    // `withdraw USDC 25` / `withdraw USDC $25`
     const m = lower.match(/^withdraw\s+([a-z]+)\s+\$?(\d+(?:\.\d+)?)$/);
     if (m) {
       const token = m[1].toUpperCase();
       return { alias: 'withdraw', params: { token, amount: parseFloat(m[2]) } };
+    }
+  }
+  {
+    // `withdraw USDC max` / `withdraw USDC all` / `withdraw USDC 100%`
+    // — pull the full available basket balance for that token.
+    const m = lower.match(/^withdraw\s+([a-z]+)\s+(max|all|100\s*%)$/);
+    if (m) {
+      const token = m[1].toUpperCase();
+      return { alias: 'withdraw', params: { token, amount: 'max' } };
+    }
+  }
+  {
+    // Symmetry with the number forms — accept `withdraw max USDC` too.
+    const m = lower.match(/^withdraw\s+(max|all|100\s*%)\s+([a-z]+)$/);
+    if (m) {
+      const token = m[2].toUpperCase();
+      return { alias: 'withdraw', params: { token, amount: 'max' } };
     }
   }
 

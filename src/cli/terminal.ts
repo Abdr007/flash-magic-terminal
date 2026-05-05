@@ -249,7 +249,16 @@ const ARG_PARSERS: Record<string, (args: string[], rawRest: string) => Record<st
 
   // — vault
   deposit: ([token, amt]) => ({ token: (token ?? '').toUpperCase(), amount: N(amt) }),
-  withdraw: ([token, amt]) => ({ token: (token ?? '').toUpperCase(), amount: N(amt) }),
+  withdraw: ([token, amt]) => {
+    // Accept `max` / `all` / `100%` as an alias for "the full available
+    // basket balance for this token". The withdraw tool detects the literal
+    // 'max' and resolves it against the live balance at execute time.
+    const a = (amt ?? '').toLowerCase().replace(/\s/g, '');
+    if (a === 'max' || a === 'all' || a === '100%') {
+      return { token: (token ?? '').toUpperCase(), amount: 'max' };
+    }
+    return { token: (token ?? '').toUpperCase(), amount: N(amt) };
+  },
 
   // — trading (close / reverse / partial / increase / collateral)
   close: ([m, s, recv]) => ({
