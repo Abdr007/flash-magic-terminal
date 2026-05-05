@@ -363,7 +363,10 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
   // ─── Frame builder — same chrome as v1 ────────────────────────
   const buildFrame = (rows: MarketRow[]): string[] => {
     const termHeight = process.stdout.rows || 24;
-    const now = new Date().toLocaleTimeString();
+    // Include the date so a monitor left running across midnight remains
+    // unambiguous. Locale picks short forms automatically.
+    const nowD = new Date();
+    const now = `${nowD.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}  ${nowD.toLocaleTimeString()}`;
 
     const rpcMs = telemetry.rpcLatencyMs;
     const rpcStr =
@@ -430,9 +433,9 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     const lines: string[] = [
       `  ${c.teal.bold('FLASH MAGIC')} ${c.faint('—')} ${c.teal.bold('MARKET MONITOR')}    ${headerRight}`,
       telemetryLine,
-      `  ${c.faint('─'.repeat(85))}`,
+      `  ${c.faint('─'.repeat(95))}`,
       hdr,
-      `  ${c.faint('─'.repeat(85))}`,
+      `  ${c.faint('─'.repeat(95))}`,
     ];
 
     for (const r of visibleRows) {
@@ -523,7 +526,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       `${c.muted('Σ OI')} ${formatUsd(totalOi)}  ${c.faint('·')}  ` +
       `${c.muted('Σ 24h vol')} ${formatUsd(totalVol)}`;
 
-    lines.push(`  ${c.faint('─'.repeat(85))}`);
+    lines.push(`  ${c.faint('─'.repeat(95))}`);
     lines.push(`  ${sessParts}    ${c.faint('|')}    ${totalsLine}`);
 
     return lines;
