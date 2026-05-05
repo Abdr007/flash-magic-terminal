@@ -1,50 +1,77 @@
-# Flash Magic Terminal
+<div align="center">
 
-Sub-second perpetuals trading on [Flash Magic Trade](https://beta.flash.trade) (MagicBlock ER) — a Bloomberg-grade on-chain trading terminal.
+<pre>
+░█▀▀░█░░░█▀█░█▀▀░█░█░░░█▄█░█▀█░█▀▀░▀█▀░█▀▀
+░█▀▀░█░░░█▀█░▀▀█░█▀█░░░█░█░█▀█░█░█░░█░░█░░
+░▀░░░▀▀▀░▀░▀░▀▀▀░▀░▀░░░▀░▀░▀░▀░▀▀▀░▀▀▀░▀▀▀
+
+       ▓▒░  T E R M I N A L  ░▒▓
+              v 0 . 1 — m a i n n e t
+</pre>
+
+### `>>` SUB-SECOND PERPETUALS · ON-CHAIN · ZERO-LATENCY-FEEL `<<`
+
+A Bloomberg-grade trading terminal for **[Flash Magic Trade](https://beta.flash.trade)** running on **MagicBlock's ephemeral rollups**. Trades commit on the ER in **~200 ms**, settle to Solana L1 in the background. Natural-language commands. Atomic reverse. Inline TP/SL. Live Pyth + on-chain OI monitor. All in your terminal.
+
+[![CI](https://github.com/Abdr007/flash-magic-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/Abdr007/flash-magic-terminal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](./LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A522-43853d?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![Solana](https://img.shields.io/badge/Solana-mainnet--beta-9945FF?style=flat-square&logo=solana&logoColor=white)](https://solana.com)
+[![MagicBlock](https://img.shields.io/badge/MagicBlock-ER-FF7A00?style=flat-square)](https://www.magicblock.gg)
+[![Pyth](https://img.shields.io/badge/Pyth-Hermes-E6007A?style=flat-square)](https://pyth.network)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](./CONTRIBUTING.md)
+
+[ **Install** ](#-install) · [ **Quickstart** ](#-quickstart) · [ **Commands** ](#-command-reference) · [ **Architecture** ](#-architecture) · [ **Performance** ](#-performance) · [ **Security** ](#-safety--security) · [ **Contributing** ](./CONTRIBUTING.md)
 
 ```
-   ███████╗██╗      █████╗ ███████╗██╗  ██╗
-   ██╔════╝██║     ██╔══██╗██╔════╝██║  ██║
-   █████╗  ██║     ███████║███████╗███████║
-   ██╔══╝  ██║     ██╔══██║╚════██║██╔══██║
-   ██║     ███████╗██║  ██║███████║██║  ██║
-   ╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
-
-   ◆  MAGIC TERMINAL · v0.1
+█▓▒░  Trading from the cursor. The chart, the book, and the trigger — one blinking line.  ░▒▓█
 ```
 
-## What it is
+</div>
 
-A polished terminal client for trading Flash V2 perps on Solana via MagicBlock's ephemeral rollups. Trades commit on the ER (sub-second), settle to L1. Supports natural-language commands, atomic reverse, inline TP/SL, smart auto-detection, real-time market monitor with Pyth prices + on-chain OI, and full RPC management.
+---
 
-## Install
+## ░ Why this exists
+
+Trading perps from a web UI is fine — until you want **speed, scriptability, and signal density**. Flash Magic Terminal is a single-binary CLI that:
+
+- Commits trades on **MagicBlock's ephemeral rollup** — ~200–300 ms typical end-to-end
+- Settles state to **Solana L1** in the background
+- Speaks **natural language** — `yo open a sol long for ten dollars at 2x` ≡ `long SOL 10 2x`
+- Bundles **TP / SL atomically** with the open instruction
+- Performs **atomic reverse** (close + reopen opposite side) in **one** ER transaction
+- Renders a **live market monitor** (Pyth Hermes + on-chain OI + L/S ratio) inside the terminal
+- Carries a strict **signing guard**: rate limits, per-trade caps, audit log, keypair zeroing on disconnect
+
+Everything a power user wants from a serious trading desk — without leaving the prompt.
+
+## ░ Install
 
 ```bash
 git clone https://github.com/Abdr007/flash-magic-terminal.git
 cd flash-magic-terminal
 npm install
 npm run build
-npm install -g .   # make `magic` available globally
+npm install -g .          # exposes the `magic` binary globally
 ```
-
-Then:
 
 ```bash
 magic
 ```
 
-Requires Node 22+.
+> Requires **Node 22+**. Tested on macOS and Linux.
 
-## First-run flow
+## ░ First-run flow
 
-1. **Wallet picker** — pick a saved wallet, import a keypair file, or create a new one. Keypairs live in `~/.config/solana/<name>.json` with mode 0600. The CLI never copies key material.
-2. **Connect** — banner shows network / pool / program / router / wallet.
+1. **Wallet picker** — pick a saved wallet, import a keypair file, or create a new one. Keypairs live in `~/.config/solana/<name>.json` with mode `0600`. The CLI never copies key material across files.
+2. **Connect** — banner shows network · pool · program · router · wallet.
 3. **Trade**.
 
-## Quick start
+## ░ Quickstart
 
 ```
-flash › account                       # see Flash Account vs wallet balances
+flash › account                       # Flash Account vs wallet, side-by-side
 flash › deposit USDC 50               # fund the basket
 flash › long SOL 5 2x                 # open SOL long, $5 collateral, 2x leverage
 flash › monitor                       # live market table (Pyth + ER)
@@ -52,7 +79,7 @@ flash › close sol long                # close it
 flash › withdraw USDC 50              # pull back to wallet
 ```
 
-## Command reference (highlights)
+## ░ Command reference
 
 ### Trading
 
@@ -64,7 +91,7 @@ flash › withdraw USDC 50              # pull back to wallet
 | `close 50% of SOL long` | Partial close by percent |
 | `close $20 of SOL long` | Partial close by USD amount |
 | `close all` | Market-close every open position |
-| `reverse SOL long` | Atomic flip (close + reopen opposite side) |
+| `reverse SOL long` | **Atomic** flip (close + reopen opposite side) |
 | `increase SOL long 10` | Grow size by $10 |
 | `add SOL long 5` / `remove SOL long 5` | Adjust collateral |
 
@@ -134,7 +161,7 @@ inspect                 # pool, program, custodies, delegation summary
 verify                  # CLI ↔ on-chain parity audit
 ```
 
-## Architecture
+## ░ Architecture
 
 ```
                   ┌────────────────┐
@@ -168,23 +195,25 @@ verify                  # CLI ↔ on-chain parity audit
                                 └─────────┘
 ```
 
-Key modules:
+### Key modules
 
-- `src/cli/terminal.ts` — REPL, command dispatch, wallet/rpc subcommands
-- `src/cli/interpreter.ts` — natural-language parser (1,500-line port from v1, ported tests pass)
-- `src/cli/v2-market-monitor.ts` — TUI monitor with Pyth Hermes + ER OI
-- `src/client/magic-client.ts` — wraps the Flash Magic SDK; trade hot path with cached oracle, atomic reverse, blockhash warmer
-- `src/data/pyth-prices.ts` — Pyth Hermes + Benchmark for live prices and 24h change
-- `src/data/volume-indexer.ts` — in-process Anchor event indexer (24h volume aggregation)
-- `src/network/rpc-manager.ts` — multi-endpoint RPC manager with persistence
-- `src/wallet/walletManager.ts` — keypair loading, idle-timeout disconnect, balance reads
-- `src/security/signing-guard.ts` — rate limits + max-trade caps + audit log
+| Path | Role |
+|---|---|
+| `src/cli/terminal.ts` | REPL, command dispatch, wallet/rpc subcommands |
+| `src/cli/interpreter.ts` | Natural-language parser (688 LOC) — free word order, fuzzy markets, number words |
+| `src/cli/v2-market-monitor.ts` | TUI monitor: Pyth Hermes + ER OI |
+| `src/client/magic-client.ts` | Flash Magic SDK wrapper; trade hot path with cached oracle, atomic reverse, blockhash warmer |
+| `src/data/pyth-prices.ts` | Pyth Hermes + Benchmark for live prices and 24h change |
+| `src/data/volume-indexer.ts` | In-process Anchor event indexer (24h volume aggregation) |
+| `src/network/rpc-manager.ts` | Multi-endpoint RPC manager with persistence |
+| `src/wallet/walletManager.ts` | Keypair loading, idle-timeout disconnect, balance reads |
+| `src/security/signing-guard.ts` | Rate limits + max-trade caps + audit log |
 
-## Configuration
+## ░ Configuration
 
-Precedence: env vars > `~/.magic/config.json` > defaults.
+Precedence: **env vars > `~/.magic/config.json` > defaults**.
 
-See `.env.example` for the full list. Common overrides:
+See [`.env.example`](./.env.example) for the full list. Common overrides:
 
 ```bash
 MAGIC_L1_RPC_URL=https://your-helius-or-quicknode-url
@@ -194,47 +223,93 @@ SESSION_TIMEOUT_MS=0   # disable wallet idle-disconnect entirely
 
 The `rpc` subcommands write directly to `~/.magic/config.json`.
 
-## Performance
+## ░ Performance
 
-- Open / close / reverse: ~200-300ms typical
-- Pyth fetch: cached registry; live prices in ~100ms after warm-up
-- ER market read: one batch call for all 27+ markets
+| Operation | Typical |
+|---|---|
+| Open / close / reverse | **~200–300 ms** end-to-end |
+| Atomic reverse (single ER tx) | **~250 ms** |
+| Pyth fetch (warm) | **~100 ms** |
+| ER market read (all 27+ markets) | **one batched call** |
 
-## Testing
+Hot-path optimisations:
+
+- Oracle price cache, warmed at startup and refreshed on use
+- Blockhash warmer running on its own interval
+- ER router health-pinged in background
+- `skipConfirm` on submit; background watcher surfaces real on-chain errors within ~2 s
+
+## ░ Safety & security
+
+- **Signing guard** (`src/security/signing-guard.ts`): max collateral, max leverage, max position size, max trades/minute, min inter-trade delay
+- **Trade-side mutex** prevents concurrent submission
+- **Keypair hygiene**: secret bytes zeroed on `wallet disconnect`; integrity check before every sign
+- **Audit log** at `~/.magic/signing-audit.log` (no key material ever written)
+- **Background error watcher** fetches the tx and surfaces on-chain Anchor errors after submit
+- **`.env` and `.magic/` gitignored**; wallet files written with mode `0600`
+
+See [SECURITY.md](./SECURITY.md) for the full policy and disclosure process.
+
+## ░ Testing
 
 ```bash
 npm test               # 116-case dispatch matrix (parser → schema)
+npm run typecheck      # strict TS
+npm run lint           # ESLint
 ```
 
-Covers free word order, greetings, number words, typo correction, inline TP/SL, partial close, all collateral verbs, plus all uppercase-input variants.
+The dispatch matrix covers free word order, greetings, number words, typo correction, inline TP/SL, partial close, all collateral verbs, plus uppercase-input variants.
 
-Probe scripts in `scripts/` exercise the live ER for OI, prices, market status.
+Probe scripts in [`scripts/`](./scripts) exercise the live ER for OI, prices, market status, trade gates.
 
-## Safety
-
-- All trades go through `signing-guard.ts`: max collateral, max leverage, max position size, max trades/minute, min inter-trade delay.
-- Trades are submitted with `skipConfirm` for speed; a background watcher fetches the tx and surfaces real on-chain errors (insufficient balance, etc.) within ~2s.
-- Keypair handling zeroes secret bytes on disconnect.
-- `.env` and `.magic/` are gitignored. Wallet files are mode 0600.
-
-## Production readiness
+## ░ Production readiness
 
 | Feature | State |
 |---|---|
-| Trade execution (open/close/reverse/limit/triggers) | ✅ |
-| Free word-order natural language parser | ✅ |
+| Trade execution (open / close / reverse / limit / triggers) | ✅ |
+| Free word-order natural-language parser | ✅ |
 | RPC failover (manual) | ✅ via `rpc set / add / remove` |
-| Auto RPC failover on health degradation | not yet |
-| State reconciliation on startup | not yet |
-| Test coverage | parser-side only (116 cases) |
-| Documentation | this README |
+| Signing guard + audit log | ✅ |
+| Strict TS, ESLint, dispatch matrix tests | ✅ |
+| Auto RPC failover on health degradation | 🚧 planned |
+| State reconciliation on startup | 🚧 planned |
+| Volume indexer wired into monitor | 🚧 built, not yet displayed |
 
-## License
+## ░ Roadmap
+
+See [CHANGELOG.md](./CHANGELOG.md) for the running ledger.
+
+- ▣ Auto RPC failover on slot-lag / latency degradation
+- ▣ Volume indexer wired into the monitor (24 h ER-derived volume per market)
+- ▣ Pyth schedule-driven market session detection (replace hardcoded ET-time logic)
+- ▣ Plugin loader v2 (community tool packs)
+- ▣ Strategy DSL — `if SOL > 200 then close all` style automations
+
+## ░ Contributing
+
+PRs welcome. Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the workflow, coding conventions, and how to run the dispatch matrix locally.
+
+By participating you agree to the [Code of Conduct](./CODE_OF_CONDUCT.md).
+
+## ░ License
 
 MIT — see [LICENSE](./LICENSE).
 
-## Acknowledgements
+## ░ Acknowledgements
 
 - [Flash Trade](https://flash.trade) — protocol
 - [MagicBlock](https://www.magicblock.gg) — ephemeral rollups powering sub-second confirms
-- [Pyth Network](https://pyth.network) — price feeds
+- [Pyth Network](https://pyth.network) — price feeds & 24 h benchmark
+
+---
+
+<div align="center">
+
+```
+▓▒░  Built for traders who want the chart, the book, and the trigger pipeline  ░▒▓
+▓▒░  in one blinking cursor.                                                   ░▒▓
+```
+
+<sub>◆  m a g i c   t e r m i n a l  ◆</sub>
+
+</div>

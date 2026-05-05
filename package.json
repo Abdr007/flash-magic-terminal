@@ -7,6 +7,13 @@
   "bin": {
     "magic": "dist/index.js"
   },
+  "files": [
+    "dist",
+    ".env.example",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "build": "tsc && chmod +x dist/index.js",
     "dev": "tsx src/index.ts",
@@ -15,7 +22,8 @@
     "lint:fix": "eslint src/ --fix",
     "test": "vitest run",
     "format": "prettier --write src/",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -30,9 +38,21 @@
     "cli",
     "trading",
     "terminal",
-    "bloomberg"
+    "bloomberg",
+    "pyth",
+    "defi",
+    "web3"
   ],
+  "author": "Flash Magic Terminal contributors",
   "license": "MIT",
+  "homepage": "https://github.com/Abdr007/flash-magic-terminal#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Abdr007/flash-magic-terminal.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Abdr007/flash-magic-terminal/issues"
+  },
   "overrides": {
     "bs58": "$bs58"
   },

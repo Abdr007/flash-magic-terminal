@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/Abdr007/flash-magic-terminal/security/policy
+    about: Please report security issues via email to xoheb@flash.trade — see SECURITY.md.
+  - name: Flash Trade protocol questions
+    url: https://flash.trade
+    about: For questions about the underlying perp protocol.
+  - name: MagicBlock ER questions
+    url: https://www.magicblock.gg
+    about: For questions about ephemeral rollups.
