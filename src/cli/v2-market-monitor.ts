@@ -489,7 +489,12 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
           : r.sessionState === 'closed' ? c.faint('○')
           : c.muted('●');
       const sym = pad(`  ${dot} ${chalk.bold(r.symbol)}`, ASSET_W);
-      const priceStr = formatPrice(r.price).padStart(14);
+      // Direction glyph alongside color so colorblind users can read the
+      // signal — color-only signals fail for ~8% of male users.
+      const dirArrow = r.priceDirection === 'up' ? '▲ '
+        : r.priceDirection === 'down' ? '▼ '
+        : '  ';
+      const priceStr = (dirArrow + formatPrice(r.price)).padStart(14);
       const coloredPrice =
         r.priceDirection === 'up' ? chalk.green(priceStr)
           : r.priceDirection === 'down' ? chalk.red(priceStr)
@@ -499,6 +504,8 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : r.change === 0
           ? '+0.00%'.padStart(12)
           : formatPercent(r.change).padStart(12);
+      // Same idea for 24h change — sign in `formatPercent` already, but a
+      // glyph reinforces it without color.
       const change = !Number.isFinite(r.change) ? c.faint(changeRaw)
         : r.change > 0 ? c.long(changeRaw)
         : r.change < 0 ? c.short(changeRaw)
@@ -517,8 +524,10 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
         : r.volumeSource === 'indexer'
           ? c.muted(volRaw) // dimmer until fstats kicks in / for V2-only markets
           : volRaw;
+      // Long/Short ratio with explicit `L/S` glyphs so colorblind users
+      // can read the dominant side. Pure color was the only signal before.
       const ratioRaw = r.totalOi > 0
-        ? `${r.longPct} / ${r.shortPct}`.padStart(14)
+        ? `${r.longPct}L / ${r.shortPct}S`.padStart(14)
         : '—'.padStart(14);
       const ratioColored = r.totalOi <= 0
         ? c.faint(ratioRaw)

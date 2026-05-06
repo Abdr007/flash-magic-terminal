@@ -235,23 +235,32 @@ Hot-path optimisations:
 ## Safety & security
 
 - **Signing guard** (`src/security/signing-guard.ts`): max collateral, max leverage, max position size, max trades/minute, min inter-trade delay
+- **Persistent kill switch** (`~/.magic/disabled`): refuses signing across restarts; survives `git checkout`
 - **Trade-side mutex** prevents concurrent submission
-- **Keypair hygiene**: secret bytes zeroed on `wallet disconnect`; integrity check before every sign
-- **Audit log** at `~/.magic/signing-audit.log` (no key material ever written)
+- **Program-ID allowlist** — every instruction's `programId` checked before signing
+- **Keypair hygiene**: secret bytes zeroed on `wallet disconnect` / SIGTERM / uncaughtException; integrity check before every sign
+- **Chain-truth verification** on withdraws — ATA + basket dual signal, never reports failure when funds moved
+- **Sentinel-aware journals** — `'already-landed'` / `'expired-but-landed'` are filtered out of solscan URLs and audit history
+- **SSRF defence** on RPC URLs — rejects RFC1918, link-local, IMDS (169.254.169.254), IPv4-mapped private addresses
+- **Audit log** at `~/.magic/signing-audit.log` (no key material ever written; ed25519-key shapes redacted from logger output)
 - **Background error watcher** fetches the tx and surfaces on-chain Anchor errors after submit
-- **`.env` and `.magic/` gitignored**; wallet files written with mode `0600`
+- **`.env` and `.magic/` gitignored**; wallet + config files written with mode `0600`
 
-See [SECURITY.md](./SECURITY.md) for the full policy and disclosure process.
+See [SECURITY.md](./SECURITY.md) for the disclosure policy and [THREAT_MODEL.md](./THREAT_MODEL.md) for assets, adversaries, and trust boundaries.
 
 ## Testing
 
 ```bash
-npm test               # 116-case dispatch matrix (parser → schema)
-npm run typecheck      # strict TS
-npm run lint           # ESLint
+npm test                  # unit + property tests (~200 cases)
+npm run test:property     # property-based money-math invariants (fast-check)
+npm run test:integration  # devnet lifecycle (self-skips when secrets unset)
+npm run typecheck         # strict TS
+npm run lint              # ESLint
 ```
 
-The dispatch matrix covers free word order, greetings, number words, typo correction, inline TP/SL, partial close, all collateral verbs, plus uppercase-input variants.
+- **Unit / dispatch** — 116-case parser → schema matrix, plus targeted tests for `composeBalanceMap`, `OracleExponentCache`, `verifyKeypairIntact`, `verifyWithdrawLanded`, `inferL1AuditType`, and snapshot tests for `renderCard`.
+- **Property** — invariants on `priceToNumber`, `liquidationPriceEstimate`, `pnlUsd`, `effectiveLeverage`, `feeUsdEstimate`, `liquidationDistance`, plus all of `format.ts` (no NaN / Infinity leaks under any input).
+- **Integration** — full devnet lifecycle (`connect → markets → oracle → portfolio → preview → balances`), gated on `MAGIC_TEST_KEYPAIR_BASE58` + `MAGIC_TEST_DEVNET_RPC` env. Writes are gated separately on `MAGIC_TEST_RUN_WRITES=1`.
 
 Probe scripts in [`scripts/`](./scripts) exercise the live ER for OI, prices, market status, trade gates.
 

@@ -8,6 +8,7 @@
  */
 
 import idl from '@flash_trade/magic-trade-client/dist/idl/magic_trade.json' with { type: 'json' };
+import { TradingError } from '../utils/errors.js';
 
 interface IdlError {
   code: number;
@@ -228,4 +229,23 @@ export function mapSdkError(err: unknown, context?: string): string {
 export function isAccountNotInitialized(err: unknown): boolean {
   const p = extractCustom(err);
   return p?.name === 'AccountNotInitialized';
+}
+
+/**
+ * Wrap an unknown SDK / on-chain error in a `TradingError` so call sites can
+ * `throw toTradingError(err, 'context')` without losing the original error
+ * (kept as `cause`) AND without losing the parsed Anchor code/name. Pre-fix,
+ * each site did `throw new Error(mapSdkError(...))` — that flattened the
+ * stack to a string and made post-mortem debugging in NO_DNA pipelines a
+ * nightmare because the agent saw the friendly hint but no chain context.
+ */
+export function toTradingError(err: unknown, context?: string): TradingError {
+  const friendly = mapSdkError(err, context);
+  const parsed = extractCustom(err);
+  return new TradingError(friendly, {
+    cause: err,
+    anchorCode: parsed?.code,
+    anchorName: parsed?.name,
+    context: context ? { context } : undefined,
+  });
 }

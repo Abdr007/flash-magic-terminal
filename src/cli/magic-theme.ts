@@ -83,11 +83,17 @@ export function truncate(s: string, max: number): string {
   return vlen(s) <= max ? s : s.slice(0, Math.max(1, max - 1)) + '…';
 }
 
-/** Truncate a long URL by middle-eliding while preserving host + tail. */
+/**
+ * Truncate a long URL by middle-eliding while preserving host + tail.
+ * Strips ANSI before measuring/slicing so a chalk-wrapped URL doesn't
+ * get cut mid-escape (which would corrupt downstream rendering).
+ */
 export function compactUrl(url: string, max = 60): string {
-  if (url.length <= max) return url;
-  const head = url.slice(0, Math.floor(max * 0.55));
-  const tail = url.slice(-Math.floor(max * 0.35));
+  // eslint-disable-next-line no-control-regex
+  const plain = url.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+  if (plain.length <= max) return plain;
+  const head = plain.slice(0, Math.floor(max * 0.55));
+  const tail = plain.slice(-Math.floor(max * 0.35));
   return `${head}…${tail}`;
 }
 
@@ -102,13 +108,26 @@ export function marketHeader(symbol: string, side: string, leverage?: number): s
   return parts.join(' ' + DOT + ' ');
 }
 
-/** Latency pill — green/yellow/red based on the brand-aligned thresholds. */
+/**
+ * Latency pill — four-tier color + ms/s format that matches user perception:
+ *  - <500ms  green       fast (cache hit, ER confirm)
+ *  - <2s     yellow      acceptable
+ *  - <10s    red         slow but landed
+ *  - ≥10s    red bold + "(slow)" suffix      something is wrong (RPC timing out)
+ *
+ * Sub-second values render as `Xms` (e.g. `47ms`) instead of `0.05s` —
+ * leading-zero seconds hide the magnitude.
+ */
 export function latencyPill(ms: number): string {
-  const seconds = ms / 1000;
-  const text = seconds < 1 ? `${seconds.toFixed(2)}s` : `${seconds.toFixed(1)}s`;
+  const text = ms < 1000
+    ? `${Math.round(ms)}ms`
+    : ms < 10_000
+    ? `${(ms / 1000).toFixed(2)}s`
+    : `${(ms / 1000).toFixed(1)}s`;
   if (ms < 500) return `${c.long('⚡')} ${c.long(text)}`;
-  if (ms < 2000) return `${c.warn('⚡')} ${c.warn(text)}`;
-  return `${c.short('⚡')} ${c.short(text)}`;
+  if (ms < 2_000) return `${c.warn('⚡')} ${c.warn(text)}`;
+  if (ms < 10_000) return `${c.short('⚡')} ${c.short(text)}`;
+  return `${c.short.bold('⚡')} ${c.short.bold(text)} ${c.short.bold('(slow)')}`;
 }
 
 /** Horizontal utilization bar — green→yellow→red as ratio climbs. */

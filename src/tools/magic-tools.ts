@@ -24,6 +24,8 @@ import { readMagicHistory, recordMagicTrade } from '../security/magic-history.js
 import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-health.js';
 import { startMagicAlerts, stopMagicAlerts, getMagicAlerts } from '../monitor/magic-alerts.js';
 import { renderCard, marketHeader, c, DIAMOND, DOT, pad } from '../cli/magic-theme.js';
+// Single source of truth for the oracle-price decoder. Property-tested.
+import { priceToNumber as priceToNumberLocal } from '../client/math.js';
 
 /** USDC mints — mainnet vs devnet test stable. */
 const USDC_MINT_MAINNET = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
@@ -1158,7 +1160,14 @@ export const magicOpen: ToolDefinition = {
     );
     // Open fee from the canonical SDK quote — now wired through OpenPositionResult.
     if (typeof result.feeUsd === 'number' && result.feeUsd > 0) {
-      rows.push({ label: 'Open Fee', value: c.muted(formatUsdExact(result.feeUsd)) });
+      // Prefix with `≈` when the fee was synthesized locally (4 bp model)
+      // rather than returned by the SDK simulate path. The user shouldn't
+      // reconcile a synthesized fee against the chain to the cent.
+      const feeStr = formatUsdExact(result.feeUsd);
+      rows.push({
+        label: 'Open Fee',
+        value: result.feeIsEstimate ? c.muted(`≈ ${feeStr}`) : c.muted(feeStr),
+      });
     }
     // Swap-required indicator — when the user paid in a token different from
     // the lock token, the program does an internal swap with extra slippage.
@@ -1221,18 +1230,29 @@ export const magicClose: ToolDefinition = {
 
 export const magicAddCollateral: ToolDefinition = {
   name: 'magicAddCollateral',
-  description: 'Add USDC collateral to an open position. args: market, side, amount (USDC).',
+  description: 'Add collateral to an open position. args: market, side, amount, token? (defaults USDC; SOL/BTC/etc. supported).',
   parameters: z.object({
     market: z.string(),
     side: z.enum(['long', 'short']),
     amount: z.number().positive(),
+    token: z.string().optional(),
   }),
   async execute(params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
-    const result = await client.addCollateral(params.market as string, params.side as TradeSide, params.amount as number);
+    const tokenSymbol = (params.token as string | undefined)?.toUpperCase();
+    const result = await client.addCollateral(
+      params.market as string,
+      params.side as TradeSide,
+      params.amount as number,
+      tokenSymbol,
+    );
     const sym = String(params.market).toUpperCase();
     const sideStr = String(params.side);
     const sideColor = sideStr === 'long' ? c.long : c.short;
+    // Format the amount in token-native units when not USDC, else USD.
+    const amountLabel = tokenSymbol && tokenSymbol !== 'USDC'
+      ? c.long(`+${(params.amount as number).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${tokenSymbol}`)
+      : c.long(`+${formatUsd(params.amount as number)}`);
     return {
       success: true,
       message: renderCard({
@@ -1240,7 +1260,10 @@ export const magicAddCollateral: ToolDefinition = {
         tone: 'open',
         subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
         columns: 1,
-        rows: [{ label: 'Amount', value: c.long(`+${formatUsd(params.amount as number)}`) }],
+        rows: [
+          { label: 'Amount', value: amountLabel },
+          { label: 'Asset',  value: c.primary(tokenSymbol ?? 'USDC') },
+        ],
         url: solscanTx(result.txSignature, client.network),
       }),
       txSignature: result.txSignature,
@@ -1250,18 +1273,21 @@ export const magicAddCollateral: ToolDefinition = {
 
 export const magicRemoveCollateral: ToolDefinition = {
   name: 'magicRemoveCollateral',
-  description: 'Remove USD collateral from an open position. args: market, side, amount (USD).',
+  description: 'Remove USD collateral from an open position. args: market, side, amount (USD), token? (payout asset, defaults USDC).',
   parameters: z.object({
     market: z.string(),
     side: z.enum(['long', 'short']),
     amount: z.number().positive(),
+    token: z.string().optional(),
   }),
   async execute(params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
+    const tokenSymbol = (params.token as string | undefined)?.toUpperCase();
     const result = await client.removeCollateral(
       params.market as string,
       params.side as TradeSide,
       params.amount as number,
+      tokenSymbol,
     );
     const sym = String(params.market).toUpperCase();
     const sideStr = String(params.side);
@@ -2094,10 +2120,6 @@ export const magicCancel: ToolDefinition = {
   },
 };
 
-function priceToNumberLocal(p: { price: BN; exponent: number } | undefined): number {
-  if (!p) return 0;
-  return Number(p.price) * Math.pow(10, p.exponent);
-}
 
 export const magicCancelLimit: ToolDefinition = {
   name: 'magicCancelLimit',
@@ -2110,9 +2132,21 @@ export const magicCancelLimit: ToolDefinition = {
   async execute(params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
     const r = await client.cancelLimit(params.market as string, params.side as TradeSide, params.orderId as number);
+    const sym = String(params.market).toUpperCase();
+    const sideStr = String(params.side).toUpperCase();
+    const sideColor = params.side === 'long' ? c.long : c.short;
     return {
       success: true,
-      message: `✓ Cancelled limit order #${params.orderId}\n  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
+      message: renderCard({
+        status: 'Limit Cancelled',
+        tone: 'warn',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}  ${c.muted(`#${params.orderId}`)}`,
+        columns: 1,
+        rows: [
+          { label: 'Order #', value: c.primary(String(params.orderId)) },
+        ],
+        url: solscanTx(r.txSignature, client.network),
+      }),
       txSignature: r.txSignature,
     };
   },
@@ -2169,10 +2203,20 @@ export const magicCancelTrigger: ToolDefinition = {
     }
 
     const r = await client.cancelTrigger(market, orderId, params.isStopLoss as boolean);
-    const label = params.isStopLoss ? 'stop-loss' : 'take-profit';
+    const label = params.isStopLoss ? 'Stop Loss' : 'Take Profit';
     return {
       success: true,
-      message: `✓ Cancelled ${label} #${orderId} on ${market}\n  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
+      message: renderCard({
+        status: `${label} Cancelled`,
+        tone: 'warn',
+        subtitle: `${c.primary.bold(market)}  ${c.muted(`#${orderId}`)}`,
+        columns: 1,
+        rows: [
+          { label: 'Trigger', value: c.primary(label) },
+          { label: 'Order #', value: c.primary(String(orderId)) },
+        ],
+        url: solscanTx(r.txSignature, client.network),
+      }),
       txSignature: r.txSignature,
     };
   },
@@ -2193,17 +2237,24 @@ export const magicLiquidate: ToolDefinition = {
       params.market as string,
       params.side as TradeSide,
     );
+    const sym = String(params.market).toUpperCase();
+    const sideStr = String(params.side).toUpperCase();
+    const sideColor = params.side === 'long' ? c.long : c.short;
+    const owner = String(params.positionOwner);
     return {
       success: true,
-      message: [
-        '',
-        chalk.green('  Liquidation Sent'),
-        chalk.dim('  ─────────────────'),
-        `  Owner:    ${chalk.dim(String(params.positionOwner).slice(0, 8) + '…')}`,
-        `  Market:   ${chalk.cyan(String(params.market).toUpperCase())} ${chalk.bold(String(params.side))}`,
-        `  ${c.cyan('→')} ${c.muted(solscanTx(r.txSignature, client.network))}`,
-        '',
-      ].join('\n'),
+      message: renderCard({
+        status: 'Liquidation Sent',
+        tone: 'warn',
+        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}`,
+        columns: 1,
+        rows: [
+          { label: 'Owner',  value: c.primary(`${owner.slice(0, 8)}…${owner.slice(-4)}`) },
+          { label: 'Market', value: c.primary(sym) },
+          { label: 'Side',   value: sideColor.bold(sideStr) },
+        ],
+        url: solscanTx(r.txSignature, client.network),
+      }),
       txSignature: r.txSignature,
     };
   },
@@ -2314,11 +2365,15 @@ export const magicSetTriggers: ToolDefinition = {
     const sideColor = side === 'long' ? c.long : c.short;
     const subtitle = `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}`;
     const rows: Array<{ label: string; value: string }> = [];
+    // Show the price for each trigger first (kept tight & uniform). Tx URLs
+    // go in a footer-style row when there's exactly one — otherwise we
+    // collapse to a multi-line "links" block so the card stays readable
+    // when both TP and SL fire and produce separate signatures.
     for (const s of sigs) {
       const color = s.kind === 'TP' ? c.long : c.short;
       rows.push({
         label: color.bold(s.kind),
-        value: `${c.primary(`$${s.price.toFixed(4)}`)}  ${c.muted(solscanTx(s.sig, client.network))}`,
+        value: c.primary(`$${s.price.toFixed(4)}`),
       });
     }
     for (const e of errs) {
@@ -2327,6 +2382,13 @@ export const magicSetTriggers: ToolDefinition = {
         label: color.bold(e.kind),
         value: `${c.primary(`$${e.price.toFixed(4)}`)}  ${c.short('✖ ' + e.reason)}`,
       });
+    }
+    if (sigs.length > 0) {
+      // Add a divider blank row, then a link row per signature (sentinel-safe).
+      for (const s of sigs) {
+        const color = s.kind === 'TP' ? c.long : c.short;
+        rows.push({ label: color('  ↳'), value: c.muted(solscanTx(s.sig, client.network)) });
+      }
     }
 
     return {
@@ -2359,27 +2421,44 @@ export const magicSettle: ToolDefinition = {
       const sig = await client.settleCustody(symbol);
       return {
         success: true,
-        message: [
-          '',
-          chalk.green(`  Settled ${symbol}`),
-          chalk.dim('  ─────────────────'),
-          `  ${c.cyan('→')} ${c.muted(solscanTx(sig, client.network))}`,
-          '',
-        ].join('\n'),
+        message: renderCard({
+          status: 'Settled',
+          tone: 'close',
+          subtitle: `${c.primary.bold(symbol)}`,
+          columns: 1,
+          rows: [
+            { label: 'Symbol', value: c.primary(symbol) },
+          ],
+          url: solscanTx(sig, client.network),
+        }),
         txSignature: sig,
       };
     }
     const results = await client.settleAll();
     if (results.length === 0) {
-      return { success: true, message: 'no pending credits/debits — nothing to settle' };
+      return { success: true, message: c.muted('  no pending credits/debits — nothing to settle') };
     }
-    const lines = ['', chalk.green('  Settle Complete'), chalk.dim('  ─────────────────')];
+    const okCount = results.filter((r) => !!r.sig).length;
+    const failCount = results.length - okCount;
+    const rows: Array<{ label: string; value: string }> = [];
     for (const r of results) {
-      if (r.sig) lines.push(`  ${chalk.cyan(r.symbol.padEnd(6))} ${c.muted(solscanTx(r.sig, client.network))}`);
-      else lines.push(`  ${chalk.red(r.symbol.padEnd(6))} ${chalk.red('failed:')} ${r.err}`);
+      if (r.sig) {
+        rows.push({ label: r.symbol, value: c.muted(solscanTx(r.sig, client.network)) });
+      } else {
+        rows.push({ label: c.short.bold(r.symbol), value: c.short(`✖ ${r.err}`) });
+      }
     }
-    lines.push('');
-    return { success: true, message: lines.join('\n'), data: { results } };
+    return {
+      success: failCount === 0,
+      message: renderCard({
+        status: failCount === 0 ? 'Settle Complete' : 'Settle Partial',
+        tone: failCount === 0 ? 'close' : 'warn',
+        subtitle: `${DIAMOND}  ${c.muted(`${okCount}/${results.length} settled${failCount ? ` · ${failCount} failed` : ''}`)}`,
+        columns: 1,
+        rows,
+      }),
+      data: { results },
+    };
   },
 };
 
@@ -2395,20 +2474,37 @@ export const magicHistory: ToolDefinition = {
     if (entries.length === 0) {
       return { success: true, message: chalk.dim('  no magic trades recorded yet') };
     }
+    // ANSI-safe column widths. Naive `padEnd` adds raw spaces but doesn't
+    // account for the visible width of styled cells (sd/sym are colored), so
+    // a long symbol pushed all later columns out of alignment. Fix it by
+    // computing visible width once and padding each column to the widest
+    // cell observed across the rendered set.
+    const TIME_W = 22;
+    const TYPE_W = 16;
+    const symW = entries.reduce((m, e) => Math.max(m, (e.market ?? '').length), 4);
+    const sdW = 6;
     const lines = ['', chalk.cyan('  📜 Magic History'), chalk.dim('  ─────────────────────────────────────')];
     for (const e of entries) {
       const t = new Date(e.ts).toLocaleString();
-      const sym = e.market ? chalk.bold(e.market) : '';
-      const sd = e.side ? (e.side === 'short' ? chalk.red(e.side) : chalk.green(e.side)) : '';
+      const symRaw = e.market ?? '';
+      const sym = chalk.bold(symRaw.padEnd(symW));
+      const sdRaw = e.side ?? '';
+      const sdColored = e.side === 'short' ? chalk.red(sdRaw) : e.side === 'long' ? chalk.green(sdRaw) : sdRaw;
+      const sd = sdColored + ' '.repeat(Math.max(sdW - sdRaw.length, 0));
       const detail =
         e.collateralUsd !== undefined
-          ? ` $${e.collateralUsd}${e.leverage ? ` ${e.leverage}x` : ''}`
+          ? `$${e.collateralUsd}${e.leverage ? ` ${e.leverage}x` : ''}`
           : e.sizeUsd !== undefined
-            ? ` $${e.sizeUsd}`
+            ? `$${e.sizeUsd}`
             : e.triggerPriceUsd !== undefined
-              ? ` @ $${e.triggerPriceUsd}`
+              ? `@ $${e.triggerPriceUsd}`
               : '';
-      lines.push(`  ${chalk.dim(t.padEnd(22))}${e.type.padEnd(16)}${sym} ${sd}${detail}  ${chalk.dim(e.txSignature.slice(0, 8) + '…')}`);
+      const detailW = 16;
+      const detailPadded = detail + ' '.repeat(Math.max(detailW - detail.length, 0));
+      const sigShort = isRealSignature(e.txSignature)
+        ? `${e.txSignature.slice(0, 8)}…`
+        : '(sentinel)';
+      lines.push(`  ${chalk.dim(t.padEnd(TIME_W))}${e.type.padEnd(TYPE_W)}${sym} ${sd} ${detailPadded}  ${chalk.dim(sigShort)}`);
     }
     lines.push('');
     return { success: true, message: lines.join('\n'), data: { entries } };

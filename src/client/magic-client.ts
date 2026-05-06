@@ -51,13 +51,28 @@ import {
   CollateralResult,
 } from '../types/index.js';
 import { validateInstructionPrograms } from '../security/validate-programs.js';
-import { getSigningGuard, type SigningAuditEntry } from '../security/signing-guard.js';
+import { getSigningGuard } from '../security/signing-guard.js';
 import { assertNotKilled } from '../security/kill-switch.js';
 import { getLogger } from '../utils/logger.js';
 import { getErrorMessage } from '../utils/retry.js';
 import { ReadCache } from '../utils/read-cache.js';
 import { getPoolConfig } from '../utils/pool-cache.js';
-import { mapSdkError } from './sdk-errors.js';
+import { mapSdkError, toTradingError } from './sdk-errors.js';
+// `wrapConnectionWithBlockhashCache` lives in `../utils/cached-blockhash-connection.ts`
+// and is preserved for future use against any Connection where the field
+// is settable. The SDK's `erConnection` is a getter (no setter), so this
+// client uses method-level patching inside `installBlockhashWarmer`
+// instead — see the comment there for why.
+import {
+  priceToNumber,
+  liquidationPriceEstimate,
+  feeUsdEstimate,
+} from './math.js';
+import { composeBalanceMap } from './balances.js';
+import { OracleExponentCache } from './oracle-exponent-cache.js';
+import { verifyWithdrawLanded } from './verify-withdraw.js';
+import { inferL1AuditType } from './audit-type.js';
+import { verifyKeypairIntact } from './keypair-integrity.js';
 
 const log = getLogger();
 
@@ -158,8 +173,38 @@ export class MagicTradeClient {
    * trading. ER block time is ~400ms; cache lives less than one block so we
    * never hand out a stale-by-default value.
    */
-  private blockhashCache: { blockhash: string; lastValidBlockHeight: number; fetchedAt: number } | null = null;
+  /**
+   * Mutable cache slot read by the `getLatestBlockhash` Proxy and written by
+   * both the inline cache-miss path and the background warmer. Holding the
+   * slot in a `{ ref }` wrapper lets us hand the same reference to the
+   * Proxy at construction time AND keep a typed handle here for eviction
+   * (set `.ref = null` on stale-blockhash retry).
+   */
+  private blockhashCacheRef: import('../utils/cached-blockhash-connection.js').BlockhashCacheRef =
+    { ref: null };
   private blockhashTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Per-instance oracle-exponent cache. See `oracle-exponent-cache.ts`
+   * for the rationale (per-instance prevents cross-pool / cross-network
+   * bleed; the module-level fallback inside that class lets a sibling
+   * client's earlier observation be a tier-2 hint).
+   */
+  private exponentCache = new OracleExponentCache();
+  /**
+   * Connection instance whose `getLatestBlockhash` we patched. Held so
+   * `shutdown()` can restore the original method when this client is
+   * disposed — without this, a re-created client built on the same SDK
+   * would keep serving stale values from the disposed cache closure.
+   *
+   * (Earlier we tried a Proxy-based wrapper that replaced `sdk.erConnection`
+   * wholesale, but `erConnection` is a getter with no matching setter —
+   * the integration test caught it. We're back to method-level patching.)
+   */
+  private patchedErConnection: Connection | null = null;
+  /** Original (unwrapped) `getLatestBlockhash`, restored by `shutdown()`. */
+  private originalErGetLatestBlockhash:
+    | ((...args: unknown[]) => Promise<{ blockhash: string; lastValidBlockHeight: number }>)
+    | null = null;
   // ER block time is ~400ms. Refresh aggressively (200ms) and only serve
   // cached hashes that are ≤ 500ms old — anything older risks the validator
   // having advanced past it and rejecting with "Blockhash not found".
@@ -292,6 +337,20 @@ export class MagicTradeClient {
       try { clearTimeout(handle); } catch { /* ignore */ }
     }
     this.pendingPollTimers.clear();
+    // Restore the patched Connection's `getLatestBlockhash` so a client
+    // re-created on the same SDK isn't left serving stale values from
+    // our now-disposed cache closure.
+    const erConn = this.patchedErConnection;
+    const orig = this.originalErGetLatestBlockhash;
+    if (erConn && orig) {
+      try {
+        (erConn as unknown as { getLatestBlockhash: Connection['getLatestBlockhash'] }).getLatestBlockhash =
+          orig as unknown as Connection['getLatestBlockhash'];
+      } catch { /* connection may already be released */ }
+    }
+    this.patchedErConnection = null;
+    this.originalErGetLatestBlockhash = null;
+    this.blockhashCacheRef.ref = null;
   }
 
   /**
@@ -357,11 +416,26 @@ export class MagicTradeClient {
     const owner = this.wallet.publicKey;
 
     // Basket lives on ER (live state); UDL on L1 (where deposits are written).
-    // We DON'T silently swallow basket-fetch errors — a fetch failure looks
-    // identical to "no positions" and that's how callers end up reporting fake
-    // empty state. Let the error propagate so the user sees the real reason.
+    //
+    // We deliberately distinguish two failure modes:
+    //   1. "Account does not exist" — a fresh wallet that has not yet run
+    //      `magic setup`. NOT an error. Treat as "no positions" so the
+    //      portfolio/dashboard renders a clean empty state instead of a
+    //      stack trace on first launch. This is a high-frequency UX path
+    //      and was the #1 first-impression bug.
+    //   2. Anything else (RPC down, deserialisation failure, …) — let it
+    //      propagate so the user sees the real reason rather than a
+    //      misleading "no positions".
     const [basket, ledger] = await Promise.all([
-      this.erAccounts.fetchBasket(owner) as Promise<{ positions: Array<{ market: PublicKey; position: unknown }> | null } | null>,
+      this.erAccounts
+        .fetchBasket(owner)
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/account.*does not exist|has no data|account not initialized|AccountNotInitialized/i.test(msg)) {
+            return null;
+          }
+          throw err;
+        }) as Promise<{ positions: Array<{ market: PublicKey; position: unknown }> | null } | null>,
       this.sdk.accounts.fetchUserDepositLedger(owner).catch(() => null),
     ]);
 
@@ -469,13 +543,13 @@ export class MagicTradeClient {
     try {
       result = await this.sdk.getEntryPriceAndFee(targetSymbol, lock, sdkSide, this.poolConfig, new BN(1));
     } catch (err) {
-      throw new Error(mapSdkError(err, 'price'));
+      throw toTradingError(err, 'price');
     }
     const entry = result.entryPrice as { price: BN; exponent: number };
     const price = priceToNumber(entry);
     // Remember the chain's exponent for this symbol so later TP/SL/limit
     // serialization uses the right scale rather than a hard-coded -8.
-    rememberOracleExponent(targetSymbol, entry.exponent);
+    this.rememberExponent(targetSymbol, entry.exponent);
     // Populate the cache so the next open()/reverse()/etc. skips this simulate.
     // Previously only the background warmer did this, which meant the very
     // first trade always paid the ~300-500ms simulate cost.
@@ -532,7 +606,7 @@ export class MagicTradeClient {
         this.basketPda,
       );
     } catch (err) {
-      throw new Error(mapSdkError(err, 'previewOpen'));
+      throw toTradingError(err, 'previewOpen');
     }
 
     // Stash the quote so a subsequent openPosition() call with matching params
@@ -553,7 +627,7 @@ export class MagicTradeClient {
     };
 
     const entryQuote = quote.entryPrice as { price: BN; exponent: number };
-    rememberOracleExponent(targetSymbol, entryQuote.exponent);
+    this.rememberExponent(targetSymbol, entryQuote.exponent);
     return {
       targetSymbol,
       lockSymbol,
@@ -686,12 +760,15 @@ export class MagicTradeClient {
         const sizeRaw = new BN(Math.floor((sizeUsd / cachedOracle) * 10 ** targetCustody.decimals));
         const sizeUsdRaw = new BN(Math.floor(sizeUsd * 1_000_000));
         const collUsdRaw = new BN(Math.floor(collateralAmount * 1_000_000));
-        const feeUsdRaw = new BN(Math.floor(sizeUsd * 0.0004 * 1_000_000)); // ~4 bps
+        // Pure-math helpers from `./math.ts` — property-tested for the
+        // invariants we care about (long liq < entry, fee bounded, etc.).
+        const feeUsdRaw = new BN(Math.floor(feeUsdEstimate(sizeUsd, 4) * 1_000_000));
         const oracleRaw = new BN(Math.floor(cachedOracle * 1e8));
-        // Crude liq estimate: long → entry × (1 - 1/lev × 0.95); short → entry × (1 + 1/lev × 0.95)
-        const liqUsd = side === TradeSide.Long
-          ? cachedOracle * (1 - (1 / leverage) * 0.95)
-          : cachedOracle * (1 + (1 / leverage) * 0.95);
+        const liqUsd = liquidationPriceEstimate(
+          cachedOracle,
+          leverage,
+          side === TradeSide.Long ? 'long' : 'short',
+        );
         const liqRaw = new BN(Math.floor(liqUsd * 1e8));
         quote = {
           collateralAmount: collateralRaw,
@@ -719,7 +796,7 @@ export class MagicTradeClient {
             this.basketPda,
           )) as unknown as Quote;
         } catch (err) {
-          throw new Error(mapSdkError(err, 'openPosition.quote'));
+          throw toTradingError(err, 'openPosition.quote');
         }
       }
       const collateralRawForIx = quote.collateralAmount as BN;
@@ -727,7 +804,7 @@ export class MagicTradeClient {
       const entryQuoteForOpen = quote.entryPrice as { price: BN; exponent: number };
       // Remember the chain's exponent — TP/SL serialization for non-crypto
       // markets relies on this.
-      rememberOracleExponent(targetSymbol, entryQuoteForOpen.exponent);
+      this.rememberExponent(targetSymbol, entryQuoteForOpen.exponent);
       const entryPriceForReturn = priceToNumber(entryQuoteForOpen);
       const liqPriceForReturn = priceToNumber(quote.liquidationPrice as { price: BN; exponent: number });
 
@@ -767,7 +844,7 @@ export class MagicTradeClient {
           sdkSide,
           this.poolConfig,
           {
-            triggerPrice: usdToOraclePriceFor(targetSymbol, tpPriceUsd),
+            triggerPrice: this.usdToOraclePrice(targetSymbol, tpPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: false,
           } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
@@ -782,7 +859,7 @@ export class MagicTradeClient {
           sdkSide,
           this.poolConfig,
           {
-            triggerPrice: usdToOraclePriceFor(targetSymbol, slPriceUsd),
+            triggerPrice: this.usdToOraclePrice(targetSymbol, slPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: true,
           } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
@@ -816,6 +893,10 @@ export class MagicTradeClient {
         liquidationPrice: liqPriceForReturn,
         sizeUsd: canonicalSizeUsd,
         feeUsd: Number.isFinite(feeUsdNum) ? feeUsdNum : 0,
+        // Synthesized quotes use a fixed 4 bp fee model — surface that so
+        // the caller can render "≈" prefixes / footer notes instead of
+        // implying it's a definitive on-chain number.
+        feeIsEstimate: !quoteIsCanonical,
         lockSymbol,
         swapRequired: Boolean(quote.swapRequired),
       };
@@ -888,12 +969,36 @@ export class MagicTradeClient {
     }
   }
 
-  async addCollateral(market: string, side: TradeSide, amount: number): Promise<CollateralResult> {
+  async addCollateral(
+    market: string,
+    side: TradeSide,
+    amount: number,
+    /**
+     * Optional override for the collateral asset. Defaults to USDC; when set
+     * to a non-stable (SOL, BTC, …) the SDK swaps it to the lock asset on
+     * the way in. Caller is responsible for passing a symbol that exists in
+     * the active pool — this method validates and throws a typed error
+     * otherwise so the user gets a clear "not in pool" message instead of an
+     * SDK panic.
+     */
+    depositingSymbolOverride?: string,
+  ): Promise<CollateralResult> {
     const targetSymbol = market.toUpperCase();
     const sdkSide = side === 'long' ? Side.Long : Side.Short;
     const { lockSymbol } = this.resolveMarket(targetSymbol, side);
-    const depositingSymbol = 'USDC'; // user adds collateral in USDC; SDK swaps to lock if needed
-    const depositCustody = this.poolConfig.getCustodyFromSymbol(depositingSymbol);
+    const depositingSymbol = (depositingSymbolOverride ?? 'USDC').toUpperCase();
+    let depositCustody;
+    try {
+      depositCustody = this.poolConfig.getCustodyFromSymbol(depositingSymbol);
+    } catch {
+      throw new Error(
+        `Collateral asset \`${depositingSymbol}\` is not in the active pool. ` +
+        `Available: ${this.poolConfig.tokens.map((t) => t.symbol).join(', ')}`,
+      );
+    }
+    // Use the deposit-token's decimals (USDC=6, SOL=9, BTC=8 etc.) — we used
+    // to hard-code 6 because we always assumed USDC; that broke SOL/BTC adds
+    // by 10³ / 10² respectively.
     const amountRaw = new BN(Math.floor(amount * 10 ** depositCustody.decimals));
 
     const guard = getSigningGuard();
@@ -928,11 +1033,25 @@ export class MagicTradeClient {
     }
   }
 
-  async removeCollateral(market: string, side: TradeSide, amount: number): Promise<CollateralResult> {
+  async removeCollateral(
+    market: string,
+    side: TradeSide,
+    amount: number,
+    /** Optional payout asset (defaults to USDC). Validated against the pool. */
+    dispensingSymbolOverride?: string,
+  ): Promise<CollateralResult> {
     const targetSymbol = market.toUpperCase();
     const sdkSide = side === 'long' ? Side.Long : Side.Short;
     const { lockSymbol } = this.resolveMarket(targetSymbol, side);
-    const dispensingSymbol = 'USDC'; // payout in USDC by default
+    const dispensingSymbol = (dispensingSymbolOverride ?? 'USDC').toUpperCase();
+    try {
+      this.poolConfig.getCustodyFromSymbol(dispensingSymbol);
+    } catch {
+      throw new Error(
+        `Payout asset \`${dispensingSymbol}\` is not in the active pool. ` +
+        `Available: ${this.poolConfig.tokens.map((t) => t.symbol).join(', ')}`,
+      );
+    }
     // remove takes USD-denominated delta (6dp).
     const amountUsd = new BN(Math.floor(amount * USD_POWER));
 
@@ -1062,12 +1181,33 @@ export class MagicTradeClient {
         const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
         const oraclePrice = this.cachedOraclePrice(targetSymbol)
           ?? (await this.fetchOraclePrice(targetSymbol).catch(() => 0));
-        const haircut = 0.95;
-        const liq = oraclePrice > 0
-          ? (newSide === TradeSide.Long
-              ? oraclePrice * (1 - haircut / leverage)
-              : oraclePrice * (1 + haircut / leverage))
-          : 0;
+        // Prefer the REAL liquidation price from the chain — the new position
+        // is on-chain after `flipPosition`, so a quick getPositions() lookup
+        // gives us the program-computed liq instead of the haircut estimate.
+        // Falls back to the linear estimate only if the lookup fails or the
+        // matching position can't be found (e.g. close-then-open hadn't yet
+        // propagated to the read path). Never throws — best-effort signal.
+        let liq = 0;
+        try {
+          const positions = await this.getPositions();
+          const match = positions.find((p) =>
+            p.market.toUpperCase() === targetSymbol &&
+            String(p.side).toLowerCase() === (newSide === TradeSide.Long ? 'long' : 'short'),
+          );
+          if (match && Number.isFinite(match.liquidationPrice) && match.liquidationPrice > 0) {
+            liq = match.liquidationPrice;
+          }
+        } catch { /* fall back below */ }
+        if (liq === 0 && oraclePrice > 0) {
+          // Linear estimate from `math.ts` — same invariants as the synth-
+          // quote path, so a future tuning of the haircut affects both
+          // call sites consistently.
+          liq = liquidationPriceEstimate(
+            oraclePrice,
+            leverage,
+            newSide === TradeSide.Long ? 'long' : 'short',
+          );
+        }
         return {
           txSignature: flip.openSig,
           newSide: flip.newSide,
@@ -1102,14 +1242,12 @@ export class MagicTradeClient {
     const cachedOracle = this.cachedOraclePrice(targetSymbol);
     if (cachedOracle && cachedOracle > 0) {
       const sizeRaw = new BN(Math.floor((sizeUsd / cachedOracle) * 10 ** targetCustody.decimals));
-      // Compute liq price locally: long ≈ entry × (1 - 1/lev × maint), short symmetric.
-      // Approx — we use 0.95 as the haircut factor (matches what the program
-      // computes within ~1%). Good enough for the success card; the on-chain
-      // tx still does the precise math.
-      const haircut = 0.95;
-      const liq = newSide === TradeSide.Long
-        ? cachedOracle * (1 - haircut / leverage)
-        : cachedOracle * (1 + haircut / leverage);
+      // Linear estimate from `math.ts` — invariants are property-tested.
+      const liq = liquidationPriceEstimate(
+        cachedOracle,
+        leverage,
+        newSide === TradeSide.Long ? 'long' : 'short',
+      );
       quote = {
         collateralAmount: collateralRaw,
         sizeAmount: sizeRaw,
@@ -1189,7 +1327,13 @@ export class MagicTradeClient {
     }
   }
 
-  /** @deprecated — use `reversePositionAtomic`. Kept for back-compat. */
+  /**
+   * Two-tx position flip — close the current side, then open the opposite
+   * side. Slower than `reversePositionAtomic` (~1.5s vs 0.3s) but always
+   * lands when the atomic path is unavailable. Used as the load-bearing
+   * fallback inside `reversePositionAtomic` itself, so it is NOT
+   * deprecated and SHOULD remain part of the public surface.
+   */
   async flipPosition(
     market: string,
     currentSide: TradeSide,
@@ -1444,7 +1588,7 @@ export class MagicTradeClient {
       sdkSide,
       this.poolConfig,
       {
-        triggerPrice: usdToOraclePriceFor(targetSymbol, triggerPriceUsd),
+        triggerPrice: this.usdToOraclePrice(targetSymbol, triggerPriceUsd),
         deltaSizeAmount: deltaSizeRaw,
         isStopLoss,
       } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
@@ -1545,11 +1689,11 @@ export class MagicTradeClient {
       sdkSide,
       this.poolConfig,
       {
-        limitPrice: usdToOraclePriceFor(targetSymbol, limitPriceUsd),
+        limitPrice: this.usdToOraclePrice(targetSymbol, limitPriceUsd),
         collateralAmount: collateralRaw,
         sizeAmount: sizeRaw,
-        takeProfitPrice: tpUsd ? usdToOraclePriceFor(targetSymbol, tpUsd) : usdToOraclePriceFor(targetSymbol, 0),
-        stopLossPrice: slUsd ? usdToOraclePriceFor(targetSymbol, slUsd) : usdToOraclePriceFor(targetSymbol, 0),
+        takeProfitPrice: tpUsd ? this.usdToOraclePrice(targetSymbol, tpUsd) : this.usdToOraclePrice(targetSymbol, 0),
+        stopLossPrice: slUsd ? this.usdToOraclePrice(targetSymbol, slUsd) : this.usdToOraclePrice(targetSymbol, 0),
       } as unknown as Parameters<typeof this.sdk.placeLimitOrder>[4],
       collateralToken.toUpperCase(),
     );
@@ -1601,10 +1745,10 @@ export class MagicTradeClient {
       {
         orderId,
         // All-zero "cancel sentinel" — exponent doesn't matter at value=0.
-        limitPrice: usdToOraclePriceFor(targetSymbol, 0),
+        limitPrice: this.usdToOraclePrice(targetSymbol, 0),
         sizeAmount: new BN(0),
-        stopLossPrice: usdToOraclePriceFor(targetSymbol, 0),
-        takeProfitPrice: usdToOraclePriceFor(targetSymbol, 0),
+        stopLossPrice: this.usdToOraclePrice(targetSymbol, 0),
+        takeProfitPrice: this.usdToOraclePrice(targetSymbol, 0),
       } as unknown as Parameters<typeof this.sdk.editLimitOrder>[4],
       collateralToken.toUpperCase(),
     );
@@ -1762,7 +1906,7 @@ export class MagicTradeClient {
       const result = await this.sdk.depositDirect(tokenMint, new BN(amountRaw.toString()));
       return await this.sendL1Ixs(result.instructions, result.additionalSigners, 'magic.depositDirect');
     } catch (err) {
-      throw new Error(mapSdkError(err, 'deposit'));
+      throw toTradingError(err, 'deposit');
     }
   }
 
@@ -1844,7 +1988,7 @@ export class MagicTradeClient {
       );
       return await this.sendL1Ixs([settleIx], [], `magic.settleExecute.${custodySymbol}`);
     } catch (err) {
-      throw new Error(mapSdkError(err, 'settle'));
+      throw toTradingError(err, 'settle');
     }
   }
 
@@ -1894,20 +2038,12 @@ export class MagicTradeClient {
       this.erAccounts.fetchBasket(owner).catch(() => null) as Promise<{ debits?: Array<{ mint: PublicKey; amount: BN }>; pendingCredits?: Array<{ mint: PublicKey; amount: BN }> } | null>,
       this.sdk.accounts.fetchUserDepositLedger(owner).catch(() => null) as Promise<{ deposits?: Array<{ mint: PublicKey; amount: BN }> } | null>,
     ]);
-    const map = new Map<string, { available: number; deposits: number; debits: number; pendingCredits: number; decimals: number }>();
-    for (const cust of this.poolConfig.custodies) {
-      const decimals = cust.decimals;
-      const dep = (udl?.deposits ?? []).find((d) => d.mint.equals(cust.mintKey))?.amount;
-      const deb = (basket?.debits ?? []).find((d) => d.mint.equals(cust.mintKey))?.amount;
-      const cred = (basket?.pendingCredits ?? []).find((d) => d.mint.equals(cust.mintKey))?.amount;
-      const depN = dep ? Number(dep.toString()) / 10 ** decimals : 0;
-      const debN = deb ? Number(deb.toString()) / 10 ** decimals : 0;
-      const credN = cred ? Number(cred.toString()) / 10 ** decimals : 0;
-      const available = depN - debN + credN;
-      if (depN === 0 && debN === 0 && credN === 0) continue;
-      map.set(cust.symbol, { available, deposits: depN, debits: debN, pendingCredits: credN, decimals });
-    }
-    return map;
+    return composeBalanceMap(
+      this.poolConfig.custodies,
+      udl?.deposits,
+      basket?.debits,
+      basket?.pendingCredits,
+    );
   }
 
   /**
@@ -1947,6 +2083,14 @@ export class MagicTradeClient {
     // because that's what the basket exposes and there's no oracle dependency.
     const amountTokens = tokenInfo ? Number(amountRaw) / 10 ** tokenInfo.decimals : Number(amountRaw);
 
+    // ALSO snapshot the user's ATA balance — the destination of the withdraw.
+    // This is the strongest signal: if the ATA balance went up by ≈
+    // amountTokens, funds physically arrived in the user's wallet, full stop.
+    // Basket-side check alone is fragile: `available = deposits - debits +
+    // pendingCredits`, and pending settle ix's can move that needle in ways
+    // that look like a withdraw without actually being one.
+    const ataPreBalance = await this.readUserAtaBalance(tokenMint).catch(() => null);
+
     const tryWithdraw = async (bundleSettle: boolean): Promise<{ requestSig: string; settleSig: string }> => {
       const reqResult = await this.sdk.requestWithdrawalWithAction(
         tokenMint,
@@ -1968,30 +2112,26 @@ export class MagicTradeClient {
       return { requestSig, settleSig };
     };
 
-    /**
-     * Verify on-chain whether the withdraw actually completed despite any
-     * thrown error. Returns true iff the basket's available balance has
-     * decreased by approximately `amountTokens` (within 1% slippage). Used
-     * as the final arbiter — we never tell the user "failed" when their
-     * funds moved.
-     */
-    const verifyLanded = async (): Promise<boolean> => {
-      if (!tokenSymbol || !preBalances) return false;
-      try {
-        const post = await this.getAvailableBalancesUncached();
-        const postAvailable = post.get(tokenSymbol)?.available ?? 0;
-        const delta = preAvailable - postAvailable;
-        // Tolerate 1% slippage against the requested amount to accommodate
-        // fee deductions + rounding. `amountTokens` is in token units,
-        // `available` is in USD for stables and tokens for non-stables —
-        // the comparison still works since we're checking "decreased by
-        // roughly N" in matching units.
-        const lower = amountTokens * 0.99;
-        return delta >= lower;
-      } catch {
-        return false;
-      }
-    };
+    // Chain-truth verifier — composed in `verify-withdraw.ts` so the
+    // dual-signal logic can be unit-tested in isolation. Closure shape
+    // here just glues this client's I/O methods to the verifier's
+    // contract.
+    const verifyLanded = (): Promise<boolean> => verifyWithdrawLanded(
+      {
+        ataPre: ataPreBalance,
+        basketPre: tokenSymbol && preBalances ? preAvailable : null,
+        tokenSymbol: tokenSymbol ?? null,
+        amountTokens,
+      },
+      {
+        readAta: () => this.readUserAtaBalance(tokenMint),
+        readBasket: async () => {
+          if (!tokenSymbol) return undefined;
+          const post = await this.getAvailableBalancesUncached();
+          return post.get(tokenSymbol)?.available;
+        },
+      },
+    );
 
     // Helper: re-classify errors that are actually success in disguise.
     const isAlreadyProcessed = (msg: string): boolean => /already been processed/i.test(msg);
@@ -2032,7 +2172,7 @@ export class MagicTradeClient {
             log.warn('magic-client', `withdraw: SDK threw "${msg2}" but chain confirms funds moved — treating as success`);
             return { requestSig: 'expired-but-landed', settleSig: 'expired-but-landed' };
           }
-          throw new Error(mapSdkError(err2, 'withdraw'));
+          throw toTradingError(err2, 'withdraw');
         }
       }
 
@@ -2041,7 +2181,7 @@ export class MagicTradeClient {
         log.warn('magic-client', `withdraw: SDK threw "${msg}" but chain confirms funds moved — treating as success`);
         return { requestSig: 'expired-but-landed', settleSig: 'expired-but-landed' };
       }
-      throw new Error(mapSdkError(err, 'withdraw'));
+      throw toTradingError(err, 'withdraw');
     }
   }
 
@@ -2240,7 +2380,7 @@ export class MagicTradeClient {
       } catch (err) {
         if (!isRetryable(err)) throw err;
         log.warn('magic-client', `${context}: stale blockhash / dup → evicting cache + retry`);
-        this.blockhashCache = null;
+        this.blockhashCacheRef.ref = null;
         const sig = await this.sdk.sendErTransaction(ixs, signers, { skipConfirm: true });
         this.pollErTxBackground(sig, context);
         this.reads.bust('portfolio:');
@@ -2261,7 +2401,7 @@ export class MagicTradeClient {
       return result.signature;
     } catch (err) {
       if (!isRetryable(err)) throw err;
-      this.blockhashCache = null;
+      this.blockhashCacheRef.ref = null;
       const result = await this.sdk.sendAndConfirmErTransaction(ixs, signers, {
         pollTimeoutMs: 10_000,
         pollIntervalMs: 500,
@@ -2451,56 +2591,65 @@ export class MagicTradeClient {
   }
 
   /**
-   * Install a background blockhash refresher on the SDK's ER connection.
-   * The SDK calls `erConn.getLatestBlockhash()` once per ER tx; by pre-warming
-   * we cut ~30-80ms off every trade. Falls back to live fetch if cache is stale.
+   * Install an in-place blockhash cache on the SDK's ER Connection plus a
+   * background refresher that keeps it warm.
+   *
+   * Implementation note — we tried a Proxy that replaced `sdk.erConnection`
+   * with a wrapper instance, but the SDK exposes `erConnection` as a
+   * GETTER (no matching setter), so field-level swap throws at runtime.
+   * Instead we mutate the Connection's `getLatestBlockhash` METHOD on
+   * the instance returned by the getter — the same approach that worked
+   * for months in production. Method-level shadow is safe across SDK
+   * upgrades as long as `Connection` keeps its method on the prototype
+   * (which it has since web3.js v1.0).
+   *
+   * Background refresher calls the ORIGINAL bound method (captured before
+   * the patch) so it actually hits the network instead of getting served
+   * its own cached value.
    */
   private installBlockhashWarmer(): void {
     const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
     if (!erConn) return;
 
-    const refresh = async () => {
-      try {
-        const bh = await erConn.getLatestBlockhash('confirmed');
-        this.blockhashCache = { ...bh, fetchedAt: Date.now() };
-      } catch {
-        // Stale cache will be detected by maxAge guard; safe to swallow.
-      }
-    };
-
-    // Wrap the connection's getLatestBlockhash to return the cached value when fresh.
     const originalGet = erConn.getLatestBlockhash.bind(erConn);
+    // Stash the original so `shutdown()` can restore the Connection
+    // exactly as the SDK created it — important when test harnesses /
+    // wallet rebuilds reuse the same Connection.
+    this.originalErGetLatestBlockhash = originalGet as unknown as typeof this.originalErGetLatestBlockhash;
+    this.patchedErConnection = erConn;
+
+    const cacheRef = this.blockhashCacheRef;
+    const maxAgeMs = MagicTradeClient.BLOCKHASH_MAX_AGE_MS;
     (erConn as unknown as { getLatestBlockhash: typeof erConn.getLatestBlockhash }).getLatestBlockhash = async (
       ...args: Parameters<typeof originalGet>
     ) => {
-      const cache = this.blockhashCache;
-      if (cache && Date.now() - cache.fetchedAt < MagicTradeClient.BLOCKHASH_MAX_AGE_MS) {
-        return { blockhash: cache.blockhash, lastValidBlockHeight: cache.lastValidBlockHeight };
+      const cached = cacheRef.ref;
+      if (cached && Date.now() - cached.fetchedAt < maxAgeMs) {
+        return { blockhash: cached.blockhash, lastValidBlockHeight: cached.lastValidBlockHeight };
       }
       const fresh = await originalGet(...args);
-      this.blockhashCache = { ...fresh, fetchedAt: Date.now() };
+      cacheRef.ref = { ...fresh, fetchedAt: Date.now() };
       return fresh;
     };
 
-    // Kick off background refresher.
+    const refresh = async () => {
+      try {
+        const bh = await originalGet('confirmed');
+        cacheRef.ref = { ...bh, fetchedAt: Date.now() };
+      } catch {
+        // The maxAge guard above triggers an inline RPC on the next call;
+        // safe to swallow here.
+      }
+    };
+
     void refresh();
     this.blockhashTimer = setInterval(refresh, MagicTradeClient.BLOCKHASH_REFRESH_MS);
     this.blockhashTimer.unref?.();
   }
 
-  /** Quick keypair sanity — secretKey not zeroed, pubkey matches. */
+  /** Delegate to `verifyKeypairIntact` — extracted for unit testing. */
   private verifyOwnerKeypair(): boolean {
-    const sk = this.wallet.secretKey;
-    if (!sk || sk.length !== 64) return false;
-    let zero = true;
-    for (let i = 0; i < sk.length; i++) {
-      if (sk[i] !== 0) {
-        zero = false;
-        break;
-      }
-    }
-    if (zero) return false;
-    return this.wallet.publicKey.toBase58() === this.walletAddress;
+    return verifyKeypairIntact(this.wallet, this.walletAddress);
   }
 
   private acquireTradeLock(key: string): void {
@@ -2548,6 +2697,51 @@ export class MagicTradeClient {
   private tokenForMintOrNull(mint: PublicKey): { symbol: string; decimals: number; isStable: boolean } | null {
     try {
       return this.poolConfig.getTokenFromMintPk(mint);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Thin wrapper over `OracleExponentCache.remember` — kept as a method so
+   * call-site signatures don't change.
+   */
+  private rememberExponent(symbol: string, exponent: number): void {
+    this.exponentCache.remember(symbol, exponent);
+  }
+
+  /**
+   * Encode a USD price for an outbound trigger / limit order, using the
+   * cached exponent for this symbol. Logs a warning when the cache
+   * misses so non-crypto markets surface "you should fetchOraclePrice
+   * first" instead of silently mis-scaling.
+   */
+  private usdToOraclePrice(symbol: string, usd: number): { price: BN; exponent: number } {
+    const r = this.exponentCache.encode(symbol, usd);
+    if (r.usedDefault) {
+      log.warn(
+        'magic-client',
+        `usdToOraclePrice(${symbol.toUpperCase()}): no observed exponent on this client, defaulting to -8.`,
+      );
+    }
+    return { price: r.price, exponent: r.exponent };
+  }
+
+  /**
+   * Read the user's ATA balance for a given mint, returned in token-units
+   * (decimal-adjusted). Returns `null` if the ATA doesn't exist yet or the
+   * RPC fails — callers must handle that by falling back to a different
+   * verification signal. Used by withdraw chain-truth verification.
+   */
+  private async readUserAtaBalance(mint: PublicKey): Promise<number | null> {
+    try {
+      const { getAssociatedTokenAddressSync } = await import('@solana/spl-token');
+      const ata = getAssociatedTokenAddressSync(mint, this.wallet.publicKey);
+      const info = await this.l1Connection.getParsedAccountInfo(ata);
+      if (!info.value) return 0; // ATA doesn't exist → effectively zero
+      const parsed = (info.value.data as { parsed?: { info?: { tokenAmount?: { uiAmount?: number } } } }).parsed;
+      const ui = parsed?.info?.tokenAmount?.uiAmount;
+      return typeof ui === 'number' && Number.isFinite(ui) ? ui : null;
     } catch {
       return null;
     }
@@ -2696,77 +2890,7 @@ export class MagicTradeClient {
  * forensic granularity (separate "init_udl" vs "init_basket" vs "delegate")
  * without forcing every L1 caller to plumb its own audit-type field.
  */
-function inferL1AuditType(context: string): SigningAuditEntry['type'] {
-  if (context.includes('initUDL')) return 'init_udl';
-  if (context.includes('initBasket')) return 'init_basket';
-  if (context.includes('delegateBasket')) return 'delegate_basket';
-  if (context.includes('deposit')) return 'deposit';
-  if (context.includes('Withdraw') || context.includes('withdraw')) return 'withdraw';
-  if (context.includes('settle') || context.includes('Settle')) return 'settle';
-  // Fallback — better than throwing; "deposit" is the closest semantic neutral.
-  return 'deposit';
-}
-
-/**
- * Per-symbol oracle exponent cache. Populated from live oracle reads (which
- * carry the chain's authoritative exponent) so subsequent writes (TP/SL/limit
- * trigger prices) serialize at the SAME exponent the chain stores. Without
- * this, a hard-coded -8 worked for crypto-USD feeds but produced a 1000×
- * mis-scaling on non-crypto markets (equities/FX/metals at -5/-4) — a TP at
- * $200 would fire at $0.002 (or never).
- *
- * Module-level so every helper that constructs an OraclePrice can consult it.
- */
-const oracleExponentBySymbol = new Map<string, number>();
-
-/** Record an observed exponent for a symbol (call from any oracle-read path). */
-function rememberOracleExponent(symbol: string, exponent: number): void {
-  if (!Number.isFinite(exponent)) return;
-  if (exponent > 0 || exponent < -18) return; // out of any realistic range
-  oracleExponentBySymbol.set(symbol.toUpperCase(), exponent);
-}
-
-/** ContractOraclePrice → JS number (price × 10^exponent). */
-function priceToNumber(p: { price: BN; exponent: number } | undefined): number {
-  if (!p) return 0;
-  // Pyth raw prices fit comfortably in JS Number for any plausible asset
-  // (BTC at $100k with expo=-8 is 1e13 — well under 2^53). Defensively
-  // detect the impossible case so a corrupted account read can't silently
-  // produce a precision-truncated price that would then size a trade.
-  const raw = Number(p.price.toString());
-  if (!Number.isFinite(raw) || raw > Number.MAX_SAFE_INTEGER) return 0;
-  if (!Number.isFinite(p.exponent) || p.exponent > 0 || p.exponent < -18) return 0;
-  const result = raw * Math.pow(10, p.exponent);
-  return Number.isFinite(result) ? result : 0;
-}
-
-/**
- * Convert a USD price (e.g. 84.50) into the on-chain `OraclePrice` shape.
- * Default exponent matches Pyth's typical -8 for crypto USD feeds — but
- * non-crypto Pyth feeds (equities/FX/metals) commonly use -5/-4. Always
- * prefer `usdToOraclePriceFor(symbol, usd)` over this raw helper so the
- * exponent observed from a prior live read is reused.
- */
-function usdToOraclePrice(usd: number, exponent = -8): { price: BN; exponent: number } {
-  const scaled = Math.round(usd * Math.pow(10, -exponent));
-  return { price: new BN(scaled), exponent };
-}
-
-/**
- * Convert a USD price into the on-chain OraclePrice using the exponent the
- * chain published for `symbol` on the most recent oracle read. Falls back to
- * -8 when no observation exists yet, but logs a warning so the caller knows
- * a live oracle read should precede this serialization.
- */
-function usdToOraclePriceFor(symbol: string, usd: number): { price: BN; exponent: number } {
-  const known = oracleExponentBySymbol.get(symbol.toUpperCase());
-  if (typeof known !== 'number') {
-    log.warn(
-      'magic-client',
-      `usdToOraclePriceFor(${symbol}): no observed exponent yet, defaulting to -8. ` +
-      `For non-crypto feeds this may serialize at the wrong scale. Caller should fetchOraclePrice first.`,
-    );
-    return usdToOraclePrice(usd, -8);
-  }
-  return usdToOraclePrice(usd, known);
-}
+// `priceToNumber`, `liquidationPriceEstimate`, `pnlUsd`, etc. are now in
+// `./math.ts` (property-tested), the per-instance oracle-exponent cache
+// lives in `./oracle-exponent-cache.ts`, and the L1 audit-type matcher
+// in `./audit-type.ts`. Re-imported at the top.

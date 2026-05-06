@@ -66,6 +66,13 @@ export interface OpenPositionResult {
   sizeUsd: number;
   /** Open fee in USD (entry-fee component). 0 if unavailable. */
   feeUsd?: number;
+  /**
+   * `true` when `feeUsd` is a local estimate (synthesized quote path uses a
+   * fixed 4 bp model to skip the SDK simulate). Callers that surface this
+   * field to the user should label it as approximate. The canonical SDK
+   * quote path leaves this `false`.
+   */
+  feeIsEstimate?: boolean;
   /** Lock-token symbol the position holds (USDC for stable longs, SOL/BTC/etc. for native). */
   lockSymbol?: string;
   /** True iff the user paid in a token different from the lock token. */

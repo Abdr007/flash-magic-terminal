@@ -121,6 +121,10 @@ export class RpcManager {
     if (idx < 0 || idx === this.activeIdx) return false;
     this.endpoints.splice(idx, 1);
     this.latencyByUrl.delete(url);
+    // Also drop the slot map entry — otherwise getSlotLag() would compute
+    // lag against a phantom endpoint's last-known slot, skewing telemetry
+    // and potentially triggering spurious failovers.
+    this.slotByUrl.delete(url);
     if (this.activeIdx > idx) this.activeIdx--;
     return true;
   }

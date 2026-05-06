@@ -126,8 +126,16 @@ export class Logger {
       // commonly appear inline in URLs (api.telegram.org/bot<token>/...).
       .replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>')
       .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, '<bot-token>')
-      // Likely ed25519 private key (88-char base58). Tx signatures are 64-87 chars and stay readable.
-      .replace(/[1-9A-HJ-NP-Za-km-z]{88}/g, (m) => m.slice(0, 8) + '***REDACTED***')
+      // Likely ed25519 private key — only when preceded by an obvious key
+      // context (`secretKey:`, `private:`, `=`, etc.). Solana tx signatures
+      // are 86-88 base58 chars too, so an unconditional 88-char redaction
+      // would also strip 20-30% of real signatures from the audit log,
+      // making forensics unreadable. The narrower context anchor preserves
+      // signatures while still catching key-shaped material.
+      .replace(/(secretKey|privateKey|private|secret_key|key)\s*[:=]\s*([1-9A-HJ-NP-Za-km-z]{86,88})/gi,
+        (_m, label: string) => `${label}=***REDACTED***`)
+      .replace(/(["'])([1-9A-HJ-NP-Za-km-z]{86,88})\1\s*,?\s*\/\/\s*priv/gi,
+        (_m, q: string) => `${q}***REDACTED***${q}`)
       // Only collapse URLs that carry an obvious credential — keep the full
       // path otherwise so audit-log Solscan-style links remain useful.
       .replace(/https?:\/\/[^\s"']*(?:api[_-]?key=|auth=|token=|@)[^\s"']*/gi, (url) => {

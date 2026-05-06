@@ -42,7 +42,12 @@ export function unbindReadline(): void {
  * dropped — propagating EPIPE here would crash the unhandledException path.
  */
 export function replSafeWrite(text: string): void {
-  const out = text.endsWith('\n') ? text : text + '\n';
+  // Normalise CRLF → LF before deciding to append a newline. A Windows-style
+  // payload ending in `\r\n` would otherwise satisfy `endsWith('\n')` while
+  // also containing an embedded CR that lands the prompt redraw on top of
+  // the user's input.
+  const normalised = text.replace(/\r\n/g, '\n').replace(/\r/g, '');
+  const out = normalised.endsWith('\n') ? normalised : normalised + '\n';
   try {
     if (!_rl) {
       process.stdout.write(out);

@@ -11,7 +11,7 @@
  */
 
 import { Connection, Keypair, PublicKey, LAMPORTS_PER_SOL } from '@solana/web3.js';
-import { readFileSync, realpathSync, statSync } from 'fs';
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from 'fs';
 import { resolve } from 'path';
 import { homedir } from 'os';
 import { getLogger } from '../utils/logger.js';
@@ -141,34 +141,38 @@ export class WalletManager {
       throw new Error(`Wallet path resolves outside home directory (symlink?). Real path: ${realPath}`);
     }
 
-    // A real keypair JSON (`[1, 2, …, 64]`) is ~129 bytes. Cap at 384 to
-    // give comfortable headroom for whitespace / older formats while still
-    // rejecting any payload large enough to hide a meaningful surprise.
-    // (Was 1024 — looser than necessary.)
-    const fileSize = statSync(realPath).size;
-    if (fileSize > 384) {
-      throw new Error(`Wallet file too large (${fileSize} bytes). Expected a 64-byte keypair JSON (~129 bytes).`);
-    }
-
-    // Defense-in-depth: enforce 0600 perms (user-only). The registry-import
-    // path (wallet-store.validateWalletPath) already does this, but the
-    // transient `wallet connect <path>` flow comes through here directly.
-    // Skipped on Windows where mode bits aren't meaningful.
-    if (process.platform !== 'win32') {
-      const mode = statSync(realPath).mode & 0o777;
-      if (mode & 0o077) {
-        throw new Error(
-          `Wallet file ${realPath} is too permissive (mode ${mode.toString(8)}). ` +
-          `Run \`chmod 600 ${realPath}\` and try again.`,
-        );
-      }
-    }
-
-    let raw: string;
+    // Open ONCE, fstat the same FD, then read from it. Closes the TOCTOU
+    // window where an attacker could swap the file between two `statSync`s
+    // and the read. Single fd, single inode, atomic w.r.t. concurrent
+    // renames on the path.
+    let fd: number;
     try {
-      raw = readFileSync(realPath, 'utf-8');
+      fd = openSync(realPath, 'r');
     } catch {
       throw new Error(`Wallet file not readable: ${realPath}`);
+    }
+    let raw: string;
+    try {
+      const fst = fstatSync(fd);
+      // A real keypair JSON (`[1, 2, …, 64]`) is ~129 bytes. Cap at 384.
+      if (fst.size > 384) {
+        throw new Error(`Wallet file too large (${fst.size} bytes). Expected a 64-byte keypair JSON (~129 bytes).`);
+      }
+      // 0600 perm check (user-only) on POSIX. Same FD, no race.
+      if (process.platform !== 'win32') {
+        const mode = fst.mode & 0o777;
+        if (mode & 0o077) {
+          throw new Error(
+            `Wallet file ${realPath} is too permissive (mode ${mode.toString(8)}). ` +
+            `Run \`chmod 600 ${realPath}\` and try again.`,
+          );
+        }
+      }
+      const buf = Buffer.alloc(fst.size);
+      const bytesRead = readSync(fd, buf, 0, fst.size, 0);
+      raw = buf.subarray(0, bytesRead).toString('utf-8');
+    } finally {
+      try { closeSync(fd); } catch { /* best-effort */ }
     }
 
     let secretKey: number[];
@@ -222,9 +226,17 @@ export class WalletManager {
     if (!this.keypair) return false;
     try {
       const sk = this.keypair.secretKey;
-      let nonZero = 0;
-      for (let i = 0; i < 32; i++) if (sk[i] !== 0) nonZero++;
-      return nonZero > 0;
+      // Solana ed25519 secret keys are 64 bytes total: bytes 0-31 are the
+      // seed and bytes 32-63 are the public key. A partial wipe of the
+      // upper half (e.g. SDK doing in-place key derivation gone wrong)
+      // would still nominally sign but produce garbage. Inspect ALL 64
+      // bytes — a healthy keypair has non-zero in BOTH halves.
+      if (sk.length !== 64) return false;
+      let nonZeroSeed = 0;
+      let nonZeroPub = 0;
+      for (let i = 0; i < 32; i++) if (sk[i] !== 0) nonZeroSeed++;
+      for (let i = 32; i < 64; i++) if (sk[i] !== 0) nonZeroPub++;
+      return nonZeroSeed > 0 && nonZeroPub > 0;
     } catch {
       return false;
     }

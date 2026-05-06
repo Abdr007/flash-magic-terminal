@@ -10,6 +10,17 @@
  *  5. Hand off to `MagicTerminal` for the interactive REPL.
  */
 
+// FAST PATH for --version: handled BEFORE any heavy import resolves.
+// Static imports below are ESM and would normally be hoisted; we keep
+// the heavy ones dynamic instead so `magic --version` exits in ~80 ms
+// (Node startup) rather than ~180 ms (full SDK + web3.js + decimal +
+// figlet + ER router config).
+const VERSION = '0.1.0';
+if (process.argv.includes('--version') || process.argv.includes('-v')) {
+  process.stdout.write(`${VERSION}\n`);
+  process.exit(0);
+}
+
 // Install the SDK noise filter BEFORE any SDK module loads.
 import { installConsoleFilter } from './cli/console-filter.js';
 installConsoleFilter();
@@ -23,8 +34,6 @@ import { c } from './cli/magic-theme.js';
 import { initLogger, getLogger, LogLevel } from './utils/logger.js';
 import { setupWallet } from './cli/wallet-flows.js';
 import { renderHero } from './cli/banner.js';
-
-const VERSION = '0.1.0';
 
 function printHelp(): void {
   process.stdout.write(`${c.teal.bold('flash-magic-terminal')} ${c.muted(`v${VERSION}`)} ${c.muted('— sub-second perpetuals on MagicBlock ER')}
@@ -192,7 +201,7 @@ async function main(): Promise<void> {
   const ask = (q: string): Promise<string> =>
     new Promise<string>((resolveAsk) => rl.question(q, (a) => resolveAsk(a)));
 
-  process.stdout.write(renderHero());
+  process.stdout.write(await renderHero());
 
   let walletInfo: { address: string; name: string } | null = null;
   try {
@@ -393,8 +402,20 @@ async function runOneShot(args: string[]): Promise<void> {
   });
 
   // Reconstruct the original command line so the existing handle() parses
-  // it the same way the REPL would. Quote args containing spaces.
-  const line = args.map((a) => a.includes(' ') ? `"${a}"` : a).join(' ');
+  // it the same way the REPL would.
+  //
+  // Naïve `arg.includes(' ') ? "..." : arg` is unsafe — an argv element
+  // containing a literal `"` would smuggle out of the quoted run and
+  // either silently corrupt the dispatch or be interpreted as a separate
+  // token. Always escape `\` and `"` inside the value, and quote any arg
+  // that contains whitespace OR shell-special chars OR a quote so the
+  // serialized form is unambiguous.
+  const line = args.map((a) => {
+    const needsQuote = /[\s"'\\$`]/.test(a) || a.length === 0;
+    if (!needsQuote) return a;
+    const escaped = a.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `"${escaped}"`;
+  }).join(' ');
   let exitCode = 0;
   try {
     // handle() is private — invoke through a public shim. The terminal

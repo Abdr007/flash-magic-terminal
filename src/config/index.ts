@@ -8,9 +8,9 @@
 import { config as loadDotenv } from 'dotenv';
 import { homedir } from 'os';
 import { resolve, isAbsolute } from 'path';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, statSync } from 'fs';
 import type { MagicConfig } from '../types/index.js';
-import { safeEnvBool, safeEnvNumber, safeEnvString } from '../utils/safe-env.js';
+import { safeEnvBool, safeEnvBoolStrict, safeEnvNumber, safeEnvString } from '../utils/safe-env.js';
 
 // ─── Config file (~/.magic/config.json) ──────────────────────────────────────
 // Precedence: env vars > config.json > defaults.
@@ -34,9 +34,20 @@ interface ConfigFileData {
 
 const CONFIG_PATH = resolve(homedir(), '.magic', 'config.json');
 
+// Hard cap so a corrupt or attacker-planted config can't OOM the process at
+// JSON.parse time. The legitimate config is small (a handful of strings +
+// numbers + a backup-rpc list) — 256 KiB is ~10× the largest sane config.
+const CONFIG_MAX_BYTES = 256 * 1024;
+
 function loadConfigFile(): ConfigFileData {
   try {
     if (!existsSync(CONFIG_PATH)) return {};
+    // Stat first — refuse oversized files BEFORE reading. Without this
+    // guard, a multi-GB symlink-target or a malicious replacement could
+    // exhaust memory in JSON.parse.
+    const st = statSync(CONFIG_PATH);
+    if (!st.isFile()) return {};
+    if (st.size > CONFIG_MAX_BYTES) return {};
     const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
     return parsed as ConfigFileData;
@@ -50,9 +61,12 @@ export function saveConfigField(key: keyof ConfigFileData | string, value: unkno
   let data: Record<string, unknown> = {};
   try {
     if (existsSync(CONFIG_PATH)) {
-      const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) as unknown;
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        data = parsed as Record<string, unknown>;
+      const st = statSync(CONFIG_PATH);
+      if (st.isFile() && st.size <= CONFIG_MAX_BYTES) {
+        const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) as unknown;
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        }
       }
     }
   } catch {
@@ -175,6 +189,12 @@ export function syncEnvLine(key: string, value: string): boolean {
   if (changed) {
     try {
       writeFileSync(path, lines.join('\n'), { mode: 0o600 });
+      // Also update process.env so any in-process re-read sees the new
+      // value WITHOUT needing a restart. Without this, the SDK-level
+      // loadConfig() called from another module path on a fresh
+      // dispatch would still see the stale env var and override the
+      // freshly-persisted config.json.
+      process.env[key] = value;
     } catch {
       return false;
     }
@@ -280,8 +300,24 @@ export function validateRpcUrl(url: string, label = 'RPC_URL'): string {
   if (parsed.username || parsed.password) {
     throw new Error(`${label} must not contain embedded credentials`);
   }
-  const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
   const allowInsecure = process.env.MAGIC_ALLOW_INSECURE_RPC === '1';
+  // SSRF defence — reject IP literals that point at private / link-local /
+  // metadata ranges. The CLI signs transactions and sends them to whatever
+  // host this URL names; an attacker who can edit config (or convince the
+  // user to paste a malicious URL) could otherwise pivot the RPC client at
+  // an internal service or the cloud IMDS endpoint and exfiltrate IAM
+  // credentials. Loopback is exempt and so is `MAGIC_ALLOW_INSECURE_RPC=1`
+  // for users running a real local validator.
+  if (!isLoopback && !allowInsecure) {
+    if (isPrivateOrSpecialHost(host)) {
+      throw new Error(
+        `${label} points at a private/link-local/metadata host (${host}); refusing. ` +
+        `Set MAGIC_ALLOW_INSECURE_RPC=1 only if you really mean it.`,
+      );
+    }
+  }
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback && allowInsecure)) {
     throw new Error(
       `${label} must use HTTPS (got ${parsed.protocol})` +
@@ -289,6 +325,53 @@ export function validateRpcUrl(url: string, label = 'RPC_URL'): string {
     );
   }
   return parsed.toString();
+}
+
+/**
+ * Return true if `host` is an IP literal in a range we refuse to talk to:
+ *   - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16   (RFC1918 private)
+ *   - 169.254.0.0/16                              (link-local incl. AWS/GCP IMDS 169.254.169.254)
+ *   - 127.0.0.0/8                                 (loopback — caller already exempts the canonical form)
+ *   - 100.64.0.0/10                               (CGNAT)
+ *   - 0.0.0.0/8                                   (unspecified)
+ *   - IPv6 fc00::/7 (ULA), fe80::/10 (link-local), ::ffff:<v4>-mapped private ranges
+ *
+ * Hostnames (non-IP) that *might* resolve to private ranges are NOT blocked
+ * — DNS rebinding is mitigated at the connect layer and adding sync DNS
+ * here would make config load blocking and racey.
+ */
+function isPrivateOrSpecialHost(host: string): boolean {
+  // Strip surrounding brackets from IPv6 literals.
+  const h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  // IPv4 literal?
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const o = v4.slice(1, 5).map((s) => Number(s));
+    if (o.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return true; // bogus → refuse
+    const [a, b] = o;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 0) return true;
+    if (a === 169 && b === 254) return true; // link-local + IMDS
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  // IPv6 literal? Cheap prefix checks — a full IPv6 parser is overkill here
+  // and Node already normalises the bracketed form via URL().
+  if (h.includes(':')) {
+    const lower = h.toLowerCase();
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // fc00::/7 ULA
+    if (lower.startsWith('fe8') || lower.startsWith('fe9') ||
+        lower.startsWith('fea') || lower.startsWith('feb')) return true; // fe80::/10
+    // ::ffff:a.b.c.d — IPv4-mapped. Re-run the v4 check on the tail.
+    const mapped = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (mapped) return isPrivateOrSpecialHost(mapped[1]);
+    return false;
+  }
+  return false;
 }
 
 export function loadConfig(): MagicConfig {
@@ -332,7 +415,10 @@ export function loadConfig(): MagicConfig {
     programIdOverride,
     walletPath,
     computeUnitPrice: safeEnvNumber('COMPUTE_UNIT_PRICE', file.compute_unit_price ?? 50_000),
-    autoConfirm: safeEnvBool('MAGIC_AUTO_CONFIRM', file.auto_confirm ?? true),
+    // Strict parse: an unrecognised value (e.g. `disable`) throws instead
+    // of silently falling back to true. A safety-critical gate must never
+    // mis-interpret user intent.
+    autoConfirm: safeEnvBoolStrict('MAGIC_AUTO_CONFIRM', file.auto_confirm ?? true),
     fastConfirm: safeEnvBool('MAGIC_FAST_CONFIRM', file.fast_confirm ?? true),
     maxCollateralPerTrade: safeEnvNumber('MAX_COLLATERAL_PER_TRADE', file.max_collateral_per_trade ?? 0),
     maxPositionSize: safeEnvNumber('MAX_POSITION_SIZE', file.max_position_size ?? 0),

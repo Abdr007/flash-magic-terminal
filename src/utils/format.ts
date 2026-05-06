@@ -39,9 +39,17 @@ export function formatPrice(value: number): string {
 
 export function formatPercent(value: number): string {
   if (!Number.isFinite(value)) return 'N/A';
-  const v = Math.abs(value) < 0.005 ? 0 : value;
-  const sign = v >= 0 ? '+' : '';
-  return `${sign}${v.toFixed(2)}%`;
+  // Lower the dead-zone to 0.0005% (0.5 bps). Anything above this is a real
+  // move and should be visible; anything below is below the precision of
+  // `.toFixed(2)` so it'd round to 0.00 anyway. The previous threshold
+  // (0.005% = 0.5%) was hiding legitimate micro-moves on the monitor's
+  // 24h-change column for low-volatility FX pairs.
+  const v = Math.abs(value) < 0.0005 ? 0 : value;
+  const sign = v > 0 ? '+' : v < 0 ? '' : '+';
+  // Show 2 decimals normally; for sub-bp values display 4 so the user
+  // sees something other than 0.00.
+  const decimals = Math.abs(v) >= 0.01 ? 2 : 4;
+  return `${sign}${v.toFixed(decimals)}%`;
 }
 
 export function formatLatency(ms: number): string {

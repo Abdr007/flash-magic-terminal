@@ -12,7 +12,7 @@
 
 import { createInterface, Interface } from 'readline';
 import chalk from 'chalk';
-import { Connection, PublicKey } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
 import { getPoolConfig } from '../utils/pool-cache.js';
 
 import type { MagicConfig, ToolContext, ToolResult } from '../types/index.js';
@@ -683,6 +683,8 @@ const HELP_GROUPS: HelpGroup[] = [
       { cmd: 'deposit USDC 50',                hint: 'Fund the basket with 50 USDC' },
       { cmd: 'deposit SOL 0.1',                hint: 'Deposit 0.1 SOL collateral' },
       { cmd: 'withdraw USDC 25',               hint: 'Withdraw 25 USDC to wallet' },
+      { cmd: 'withdraw-status',                hint: 'Did the last withdraw actually land on-chain? (chain-truth)' },
+      { cmd: 'withdraw-watch',                 hint: 'Tail in-flight withdraw confirmations until landed/expired' },
       { cmd: 'vault',                          hint: 'Show per-token balances + locked + available' },
       { cmd: 'account',                        hint: 'Flash Account vs wallet balance, side-by-side (V2)' },
       { cmd: 'settle',                         hint: 'Drain pending credits/debits across all custodies' },
@@ -761,10 +763,20 @@ function renderHelp(_engine: ToolEngine): string {
   }
 
   // ─── Built-ins ──────────────────────────────────────────────────────────
+  // Use the SAME dynamic padding rule as the groups above so the cmd column
+  // visually aligns instead of hard-coding 20 (which leaves an awkward gap
+  // for short names and clips longer ones once we add more built-ins).
+  const builtIns: HelpEntry[] = [
+    { cmd: 'help',         hint: 'Show this help screen' },
+    { cmd: 'help <cmd>',   hint: 'Per-verb usage hint (e.g. ' + c.teal.italic('help open') + ')' },
+    { cmd: 'clear',        hint: 'Clear the screen' },
+    { cmd: 'exit / quit',  hint: 'Close the terminal' },
+  ];
   lines.push(`  ${c.cyan.bold('BUILT-INS')}`);
-  lines.push(`     ${c.teal('help <cmd>'.padEnd(20))} ${c.muted('Per-verb usage hint (e.g. ' + c.teal.italic('help open') + ')')}`);
-  lines.push(`     ${c.teal('clear'.padEnd(20))} ${c.muted('Clear the screen')}`);
-  lines.push(`     ${c.teal('exit'.padEnd(20))} ${c.muted('Close the terminal')}`);
+  const builtInW = Math.max(...builtIns.map((e) => e.cmd.length)) + 2;
+  for (const e of builtIns) {
+    lines.push(`     ${c.teal(helpPad(e.cmd, builtInW))} ${c.muted(e.hint)}`);
+  }
   lines.push('');
 
   // ─── Footer — agent + safety pointers ──────────────────────────────────
@@ -1342,13 +1354,47 @@ export class MagicTerminal {
     if (result.success && (parsed.alias === 'open' || parsed.alias === 'close')) {
       const data = (result.data ?? {}) as { pnlUsd?: number };
       recordMagicAction({ type: parsed.alias as 'open' | 'close', pnlUsd: data.pnlUsd });
-      if (result.txSignature) {
-        const market = (parsed.params.market as string | undefined) ?? '?';
-        const sideRaw = (parsed.params.side as string | undefined) ?? 'long';
-        const side: 'long' | 'short' = sideRaw === 'short' ? 'short' : 'long';
-        journalMagicTrade(this.context, parsed.alias as 'open' | 'close', {
-          market,
-          side,
+    }
+
+    // Journal every signed action that produced a real on-chain signature so
+    // `magic history` / `journal` reflects the full trail (cancellations,
+    // settles, withdraws, trigger flips — not just open/close). Silent
+    // sentinels (`already-landed`, `expired-but-landed`) are filtered inside
+    // journalMagicTrade so we don't double-check here.
+    if (result.success && result.txSignature) {
+      const aliasToType: Record<string, import('../security/magic-history.js').MagicTradeEntry['type'] | undefined> = {
+        'open': 'open',
+        'close': 'close',
+        'partial-close': 'partial_close',
+        'increase': 'increase',
+        'reverse': 'reverse',
+        'add-collateral': 'add_collateral',
+        'remove-collateral': 'remove_collateral',
+        'place-limit': 'limit_place',
+        'cancel-limit': 'limit_cancel',
+        'cancel-trigger': 'trigger_cancel',
+        'cancel': 'limit_cancel',
+        'liquidate': 'liquidate',
+        'deposit': 'deposit',
+        'withdraw': 'withdraw',
+        'settle': 'settle',
+      };
+      const type = aliasToType[parsed.alias];
+      if (type) {
+        const market = (parsed.params.market as string | undefined);
+        const sideRaw = (parsed.params.side as string | undefined);
+        const side: 'long' | 'short' | undefined =
+          sideRaw === 'short' ? 'short' : sideRaw === 'long' ? 'long' : undefined;
+        const data = (result.data ?? {}) as Record<string, unknown>;
+        const num = (v: unknown): number | undefined =>
+          typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+        journalMagicTrade(this.context, type, {
+          ...(market ? { market } : {}),
+          ...(side ? { side } : {}),
+          collateralUsd: num(data.collateralUsd) ?? num((parsed.params as Record<string, unknown>).collateralUsd),
+          sizeUsd: num(data.sizeUsd),
+          leverage: num(data.leverage) ?? num((parsed.params as Record<string, unknown>).leverage),
+          triggerPriceUsd: num(data.triggerPriceUsd) ?? num((parsed.params as Record<string, unknown>).triggerPriceUsd),
           txSignature: result.txSignature,
         });
       }
@@ -1913,6 +1959,6 @@ export class MagicTerminal {
   }
 }
 
-// New `Connection` constructor isn't used here directly but we keep the
-// reference live so tree-shaking doesn't drop it from the SDK warm path.
-void Connection;
+// (Removed: a `void Connection;` line that claimed to defeat tree-shaking.
+// This is a Node CLI binary, no bundler is involved, so the line was dead
+// code with a misleading comment.)

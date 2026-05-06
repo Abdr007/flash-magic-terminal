@@ -33,7 +33,13 @@ import { Connection, Keypair } from '@solana/web3.js';
 import { MagicTradeClient } from './client/magic-client.js';
 import { WalletManager } from './wallet/walletManager.js';
 import { RpcManager, setRpcManager } from './network/rpc-manager.js';
-import { loadConfig, validateRpcUrl, loadBackupL1Rpcs } from './config/index.js';
+import {
+  loadConfig,
+  validateRpcUrl,
+  loadBackupL1Rpcs,
+  MAGIC_POOL_NAME_MAINNET,
+  MAGIC_POOL_NAME_DEVNET,
+} from './config/index.js';
 import { initSigningGuard, getSigningGuard } from './security/signing-guard.js';
 import { initLogger, LogLevel } from './utils/logger.js';
 import { TradeSide } from './types/index.js';
@@ -118,8 +124,13 @@ export interface MagicSession {
   /**
    * Tear down all background timers + clear caches. Always call this
    * when you're done — otherwise the process won't exit cleanly.
+   *
+   * Returns `{ warnings: string[] }` with one entry per phase that
+   * failed (so SDK consumers can surface a "shutdown encountered N
+   * warnings" line in their tooling). Empty array on a fully clean
+   * teardown. Never throws.
    */
-  shutdown: () => Promise<void>;
+  shutdown: () => Promise<{ warnings: string[] }>;
 }
 
 const LOG_LEVEL_MAP: Record<string, LogLevel> = {
@@ -156,10 +167,21 @@ export async function createMagicSession(opts: MagicSessionOptions = {}): Promis
   // Merge CLI config (env + ~/.magic/config.json) with the per-call overrides.
   const baseConfig = loadConfig();
   const network = opts.network ?? baseConfig.network;
+  // When the SDK consumer overrides `network` (e.g. devnet) but does NOT
+  // override `poolName`, `baseConfig.poolName` would still be the env's
+  // pool — typically mainnet's `Pool.0`. Re-derive the pool default for
+  // the resolved network so a "session on devnet" doesn't try to load
+  // mainnet's pool by accident. Explicit `opts.poolName` always wins.
+  const networkChanged = opts.network !== undefined && opts.network !== baseConfig.network;
+  const defaultPoolForNetwork = network === 'devnet'
+    ? MAGIC_POOL_NAME_DEVNET
+    : MAGIC_POOL_NAME_MAINNET;
+  const resolvedPoolName = opts.poolName
+    ?? (networkChanged ? defaultPoolForNetwork : baseConfig.poolName);
   const config = {
     ...baseConfig,
     network,
-    poolName: opts.poolName ?? baseConfig.poolName,
+    poolName: resolvedPoolName,
     l1RpcUrl: opts.l1RpcUrl ? validateRpcUrl(opts.l1RpcUrl, 'opts.l1RpcUrl') : baseConfig.l1RpcUrl,
     erRpcUrl: opts.erRpcUrl ? validateRpcUrl(opts.erRpcUrl, 'opts.erRpcUrl') : baseConfig.erRpcUrl,
     programIdOverride: opts.programIdOverride ?? baseConfig.programIdOverride,
@@ -259,9 +281,20 @@ export async function createMagicSession(opts: MagicSessionOptions = {}): Promis
     settleCustody: client.settleCustody.bind(client),
 
     async shutdown() {
-      try { client.shutdown(); } catch { /* ignore */ }
-      try { rpcManager.stopHealthMonitor(); } catch { /* ignore */ }
-      try { walletManager.disconnect(); } catch { /* ignore */ }
+      // Return per-phase warnings so SDK consumers can surface "shutdown
+      // had N warnings" instead of guessing whether teardown was clean.
+      const warnings: string[] = [];
+      try { client.shutdown(); } catch (err) { warnings.push(`client.shutdown: ${err instanceof Error ? err.message : String(err)}`); }
+      try { rpcManager.stopHealthMonitor(); } catch (err) { warnings.push(`rpcManager.stop: ${err instanceof Error ? err.message : String(err)}`); }
+      try {
+        // Defensive: if a downstream consumer attached this client to the
+        // global reconciler, tear it off so the periodic tick doesn't keep
+        // a reference past shutdown.
+        const { getReconciler } = await import('./core/state-reconciliation.js');
+        getReconciler().setClient(null);
+      } catch (err) { warnings.push(`reconciler.detach: ${err instanceof Error ? err.message : String(err)}`); }
+      try { walletManager.disconnect(); } catch (err) { warnings.push(`walletManager.disconnect: ${err instanceof Error ? err.message : String(err)}`); }
+      return { warnings };
     },
   };
 }
