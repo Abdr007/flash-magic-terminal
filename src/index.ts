@@ -15,7 +15,7 @@
 // the heavy ones dynamic instead so `magic --version` exits in ~80 ms
 // (Node startup) rather than ~180 ms (full SDK + web3.js + decimal +
 // figlet + ER router config).
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.stdout.write(`${VERSION}\n`);
   process.exit(0);
@@ -118,7 +118,7 @@ const ONE_SHOT_VERBS = new Set<string>([
   // Onboarding (no wallet required)
   'init', 'env', 'feedback',
   // Read-only
-  'portfolio', 'positions', 'status', 'inspect', 'markets', 'delegation',
+  'portfolio', 'positions', 'status', 'markets', 'delegation',
   'vault', 'account', 'acc', 'price', 'orders', 'history', 'trades',
   'journal', 'dashboard', 'alerts', 'er-health', 'er', 'health', 'verify',
   'withdraw-status', 'faucet',

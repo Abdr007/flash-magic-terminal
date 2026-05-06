@@ -213,6 +213,20 @@ export function prewarmMagicClient(opts: {
     client.watchOraclePrice(sym);
     client.fetchOraclePrice(sym).catch(() => undefined);
   }
+  // Also pre-warm oracles for any market the user has an OPEN position
+  // on. This means the very first close / reverse / increase on an
+  // existing position pays no oracle round-trip — the synth-quote path
+  // hits the cache immediately. Fully async; doesn't delay startup.
+  void (async () => {
+    try {
+      const positions = await client.getPositions();
+      const symbols = new Set(positions.map((p) => p.market.toUpperCase()));
+      for (const sym of symbols) {
+        client.watchOraclePrice(sym);
+        client.fetchOraclePrice(sym).catch(() => undefined);
+      }
+    } catch { /* best-effort — startup must not block on this */ }
+  })();
   return client;
 }
 
@@ -228,65 +242,6 @@ export function shutdownMagicClients(): void {
   _magicClientCache.clear();
 }
 
-export const magicInspect: ToolDefinition = {
-  name: 'magicInspect',
-  description: 'Show the active Magic Trade pool — markets, custodies, delegation, network.',
-  parameters: z.object({}),
-  async execute(_params, context): Promise<ToolResult> {
-    const client = buildMagicClient(context);
-
-    const [platform, delegation, basket, udl] = await Promise.all([
-      client.fetchPlatform(),
-      client.getDelegationStatus(),
-      client.fetchBasket(),
-      client.fetchUserDepositLedger(),
-    ]);
-    const pools = client.listPools();
-    const markets = client.listMarkets();
-    const custodies = client.listCustodies();
-    const allConfigs = client.listPoolConfigsAvailable();
-
-    const lines: string[] = [];
-    lines.push(`Network:  ${client.network}`);
-    lines.push(`Pool:     ${client.poolConfig.poolName} @ ${client.poolConfig.poolAddress.toBase58()}`);
-    lines.push(`Program:  ${client.programId.toBase58()}`);
-    lines.push(`Wallet:   ${client.walletAddress}`);
-    lines.push('');
-    lines.push(`Platform: ${platform ? 'initialised' : 'NOT INITIALISED — pool may not be live on this RPC'}`);
-    lines.push(`Basket:   ${client.basketPda.toBase58()} (delegated=${delegation.basketDelegated})`);
-    lines.push(`UDL:      ${udl ? 'initialised' : 'NOT initialised — run `setup`'}`);
-    lines.push('');
-    lines.push(`Pools enumerated:    ${pools.length} (active pool only — full list via SDK PoolConfig)`);
-    lines.push(`Markets:    ${markets.length}`);
-    markets.slice(0, 12).forEach((m) =>
-      lines.push(`  ${m.symbol.padEnd(10)} ${m.side.padEnd(5)}  maxLev=${m.maxLev}  ${m.pubkey.slice(0, 8)}…`),
-    );
-    if (markets.length > 12) lines.push(`  ... +${markets.length - 12} more`);
-    lines.push('');
-    lines.push(`Custodies:  ${custodies.length}`);
-    custodies.slice(0, 12).forEach((c) =>
-      lines.push(`  ${c.symbol.padEnd(10)} stable=${c.isStable} decimals=${c.decimals} ${c.pubkey.slice(0, 8)}…`),
-    );
-    if (custodies.length > 12) lines.push(`  ... +${custodies.length - 12} more`);
-    lines.push('');
-    lines.push('Other Magic-Block pools (SDK PoolConfig):');
-    allConfigs.forEach((p) => lines.push(`  ${p.cluster.padEnd(14)} ${p.poolName}${p.isActive ? ' ← active' : ''}`));
-
-    return {
-      success: true,
-      message: lines.join('\n'),
-      data: {
-        network: client.network,
-        poolName: client.poolConfig.poolName,
-        platformInitialised: platform !== null,
-        basketInitialised: basket !== null,
-        basketDelegated: delegation.basketDelegated,
-        marketCount: markets.length,
-        custodyCount: custodies.length,
-      },
-    };
-  },
-};
 
 export const magicDelegation: ToolDefinition = {
   name: 'magicDelegation',
@@ -963,36 +918,57 @@ export const magicWithdraw: ToolDefinition = {
     const recoveredFromAlreadyProcessed =
       result.requestSig === 'already-landed' || result.settleSig === 'already-landed';
 
-    const sigLines: string[] = [];
+    // Format the amount cleanly — strip float drift like
+    // `9.985586999999999` → `9.985587`. Six decimals max (matches USDC).
+    const amountFmt = Number.isInteger(amountHuman)
+      ? amountHuman.toString()
+      : Number(amountHuman.toFixed(6)).toString();
+
+    // Pick the URL (or sentinel-aware label) for the success card.
+    // Three cases:
+    //   1. Bundled path (request === settle): one tx, one URL.
+    //   2. Unbundled path (request != settle, both real): two URLs.
+    //   3. Recovery path (sentinel(s)): "(recovered via chain-truth)"
+    //      with whichever real sig we managed to capture.
+    const rows: Array<{ label: string; value: string }> = [
+      { label: 'Token',  value: c.primary.bold(symbol) },
+      { label: 'Amount', value: c.primary(`${amountFmt} ${symbol}`) },
+    ];
     if (reqSentinel && settleSentinel) {
-      // Both legs took the recovery path. Funds moved (chain-truth verified)
-      // but we don't have a clean explorer link — say so in plain text.
-      sigLines.push(
-        `  ${c.muted('note')}        ${
+      rows.push({
+        label: 'Status',
+        value: c.muted(
           recoveredFromExpiry
-            ? 'RPC poll timed out — chain confirms funds moved (run `magic history` for the audit-log signature)'
-            : 'first-attempt tx already on-chain — funds in your wallet'
-        }`,
-      );
+            ? 'chain-truth confirmed (RPC poll timed out)'
+            : 'first-attempt tx already on-chain',
+        ),
+      });
+    } else if (result.requestSig === result.settleSig) {
+      // Bundled withdraw — single tx covers both legs. One row, one link.
+      rows.push({ label: 'Tx', value: c.muted(solscanTx(result.requestSig, client.network)) });
     } else {
-      // Only render explorer URLs for real signatures.
-      if (reqSentinel) sigLines.push(`  ${c.muted('Request')}     ${c.faint('(recovered via chain-truth check)')}`);
-      else sigLines.push(`  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`);
-      if (settleSentinel) sigLines.push(`  ${c.muted('Settle')}      ${c.faint('(recovered via chain-truth check)')}`);
-      else sigLines.push(`  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`);
+      // Unbundled — two distinct sigs.
+      rows.push({
+        label: 'Request',
+        value: reqSentinel ? c.faint('(recovered)') : c.muted(solscanTx(result.requestSig, client.network)),
+      });
+      rows.push({
+        label: 'Settle',
+        value: settleSentinel ? c.faint('(recovered)') : c.muted(solscanTx(result.settleSig, client.network)),
+      });
     }
+
+    const card = renderCard({
+      status: 'Withdrawal Complete',
+      tone: 'close',
+      subtitle: `${DIAMOND}  ${c.muted('Flash Account → wallet')}`,
+      columns: 1,
+      rows,
+    });
+
     return {
       success: true,
-      message: [
-        '',
-        chalk.green('  Withdrawal Complete'),
-        chalk.dim('  ─────────────────'),
-        `  Token:             ${chalk.cyan(symbol)}`,
-        `  Amount:            ${amountHuman} ${symbol}`,
-        `  Mint:              ${mintPk.toBase58()}`,
-        ...sigLines,
-        '',
-      ].join('\n'),
+      message: card,
       // Don't expose sentinels through txSignature — downstream consumers
       // (history, audit log) treat them as real sigs and break Solscan links.
       txSignature: settleSentinel ? '' : result.settleSig,
@@ -1173,15 +1149,12 @@ export const magicOpen: ToolDefinition = {
         value: result.feeIsEstimate ? c.muted(`≈ ${feeStr}`) : c.muted(feeStr),
       });
     }
-    // Swap-required indicator — when the user paid in a token different from
-    // the lock token, the program does an internal swap with extra slippage.
-    if (result.swapRequired && result.lockSymbol) {
-      const payToken = String(params.collateralToken ?? 'USDC').toUpperCase();
-      rows.push({
-        label: 'Swap',
-        value: c.warn(`${payToken} → ${result.lockSymbol}`),
-      });
-    }
+    // Swap row historically exposed Flash's lock-asset mechanic (e.g.
+    // SUI long locks in BTC). It read as "your USDC became BTC", which
+    // is wrong — the position is on SUI, BTC is just the program's
+    // bookkeeping token. The line was confusing more than informing,
+    // so we omit it on both confirm and success cards. Power users who
+    // care about the lock structure can run `markets <symbol>`.
     if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
     if (params.sl) rows.push({ label: 'Stop Loss',   value: c.short(formatPrice(params.sl as number)) });
 
@@ -2924,7 +2897,6 @@ export function journalMagicTrade(
 export const magicTools: ToolDefinition[] = [
   magicVault,
   magicSettle,
-  magicInspect,
   magicStatus,
   magicDelegation,
   magicPortfolio,

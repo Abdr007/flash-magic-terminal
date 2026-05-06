@@ -172,7 +172,7 @@ const TRADE_VERBS = new Set(['long', 'short', 'buy', 'sell']);
 // CLI verb → tool alias (engine resolves the right ToolDefinition).
 const VERB_ALIASES: Record<string, string> = {
   portfolio: 'portfolio', positions: 'portfolio',
-  status: 'status', inspect: 'inspect', markets: 'markets',
+  status: 'status', markets: 'markets',
   delegation: 'delegation', setup: 'setup',
   deposit: 'deposit', withdraw: 'withdraw',
   'withdraw-status': 'withdraw-status',
@@ -244,7 +244,6 @@ function spinnerLabelFor(alias: string): string {
     case 'orders':              return 'reading orders…';
     case 'dashboard':           return 'composing dashboard…';
     case 'history':             return 'reading history…';
-    case 'inspect':             return 'inspecting protocol…';
     case 'verify':              return 'verifying parity…';
     case 'doctor':              return 'running diagnostics…';
     default:                    return 'working…';
@@ -336,7 +335,6 @@ const ARG_PARSERS: Record<string, (args: string[], rawRest: string) => Record<st
   // — read-only commands
   portfolio: () => ({}),
   status: () => ({}),
-  inspect: () => ({}),
   delegation: () => ({}),
   setup: () => ({}),
   vault: () => ({}),
@@ -701,7 +699,6 @@ const HELP_GROUPS: HelpGroup[] = [
       { cmd: 'markets',                        hint: 'All tradable markets, grouped, with leverage caps' },
       { cmd: 'markets crypto',                 hint: 'Filter to a category' },
       { cmd: 'price SOL',                      hint: 'Live oracle price for a market' },
-      { cmd: 'inspect',                        hint: 'Pool, program, custodies, delegation summary' },
       { cmd: 'verify',                         hint: 'CLI/UI parity audit — basket, deposits, positions' },
       { cmd: 'monitor',                        hint: 'Live market monitor TUI — Pyth prices, OI, long/short (q to exit)' },
       { cmd: 'er',                             hint: 'ER router health — latency, last error, failures' },
@@ -1183,10 +1180,32 @@ export class MagicTerminal {
       if (parsed.params.token) rows.push({ label: 'Token', value: c.primary(String(parsed.params.token).toUpperCase()) });
     } else if (parsed.alias === 'deposit' || parsed.alias === 'withdraw') {
       const token = String(parsed.params.token ?? 'USDC').toUpperCase();
-      const amount = Number(parsed.params.amount ?? 0);
+      const rawAmount = parsed.params.amount;
+      // `withdraw <token> all|max|100%` arrives here as the literal
+      // string `'max'`. Resolve it to the live basket balance for the
+      // user-visible confirm card so they see the actual number they're
+      // about to sign for, not `NaN USDC`. Fallback when balance read
+      // fails: render the literal `max` (still informative).
+      let amountLabel: string;
+      if (rawAmount === 'max') {
+        let resolved: number | null = null;
+        try {
+          const { buildMagicClient } = await import('../tools/magic-tools.js');
+          const client = buildMagicClient(this.context);
+          const bals = await client.getAvailableBalances();
+          const v = bals.get(token)?.available;
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) resolved = v;
+        } catch { /* fall through */ }
+        amountLabel = resolved !== null
+          ? `${resolved.toFixed(6).replace(/\.?0+$/, '')} ${token}  ${c.muted('(max)')}`
+          : `max ${token}`;
+      } else {
+        const n = Number(rawAmount ?? 0);
+        amountLabel = `${Number.isFinite(n) ? n : 0} ${token}`;
+      }
       subtitle = `${DIAMOND}  ${c.primary.bold(token)}`;
       rows.push({ label: 'Token',  value: c.primary.bold(token) });
-      rows.push({ label: 'Amount', value: c.primary(`${amount} ${token}`) });
+      rows.push({ label: 'Amount', value: c.primary(amountLabel) });
       if (parsed.alias === 'withdraw') {
         rows.push({ label: '', value: c.muted('2-step L1 request + L1 settle · ~1–2 s') });
       }
@@ -2105,7 +2124,7 @@ export class MagicTerminal {
     }
 
     const env = buildEnvFingerprint({
-      version: '0.3.2',
+      version: '0.3.3',
       network: this.config.network,
       pool: this.config.poolName,
       l1RpcUrl: this.config.l1RpcUrl,

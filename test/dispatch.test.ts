@@ -162,7 +162,6 @@ const HELP_COMMANDS: { line: string; expectedAlias: string }[] = [
   { line: 'markets',                      expectedAlias: 'markets' },
   { line: 'markets crypto',               expectedAlias: 'markets' },
   { line: 'price SOL',                    expectedAlias: 'price' },
-  { line: 'inspect',                      expectedAlias: 'inspect' },
   { line: 'verify',                       expectedAlias: 'verify' },
   { line: 'delegation',                   expectedAlias: 'delegation' },
   { line: 'er-health',                    expectedAlias: 'er-health' },
