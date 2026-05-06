@@ -1915,7 +1915,7 @@ export class MagicTerminal {
     }
 
     const env = buildEnvFingerprint({
-      version: '0.3.0',
+      version: '0.3.1',
       network: this.config.network,
       pool: this.config.poolName,
       l1RpcUrl: this.config.l1RpcUrl,

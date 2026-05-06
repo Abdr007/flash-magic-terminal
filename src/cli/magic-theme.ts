@@ -115,15 +115,14 @@ export function marketHeader(symbol: string, side: string, leverage?: number): s
  *  - <10s    red         slow but landed
  *  - ≥10s    red bold + "(slow)" suffix      something is wrong (RPC timing out)
  *
- * Sub-second values render as `Xms` (e.g. `47ms`) instead of `0.05s` —
- * leading-zero seconds hide the magnitude.
+ * All values render as decimal seconds (`0.34s`, `1.28s`, `12.4s`) for a
+ * consistent unit. Older `47ms` style was easier to read at the low end
+ * but mixed units across rows in dashboards and surprised users who
+ * expected one scale. 2 decimals up to 10 s; 1 decimal beyond that.
  */
 export function latencyPill(ms: number): string {
-  const text = ms < 1000
-    ? `${Math.round(ms)}ms`
-    : ms < 10_000
-    ? `${(ms / 1000).toFixed(2)}s`
-    : `${(ms / 1000).toFixed(1)}s`;
+  const seconds = ms / 1000;
+  const text = ms < 10_000 ? `${seconds.toFixed(2)}s` : `${seconds.toFixed(1)}s`;
   if (ms < 500) return `${c.long('⚡')} ${c.long(text)}`;
   if (ms < 2_000) return `${c.warn('⚡')} ${c.warn(text)}`;
   if (ms < 10_000) return `${c.short('⚡')} ${c.short(text)}`;

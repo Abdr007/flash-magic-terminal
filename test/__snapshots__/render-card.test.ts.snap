@@ -50,6 +50,6 @@ exports[`renderCard > renders a warn-toned card with latency footer 1`] = `
   ▌  TP            $100.00
   ▌  SL            $70.00
   ▌
-  ▌  ⚡ 247ms
+  ▌  ⚡ 0.25s
 "
 `;

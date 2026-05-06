@@ -1554,14 +1554,7 @@ export const magicAccount: ToolDefinition = {
       );
     }
 
-    // Totals: a clean USD line at the bottom so the user can sanity-check
-    // their net position at a glance, without having to mental-math each row.
-    tableLines.push(c.faint('─'.repeat(COL_TOKEN + COL_FLASH + COL_WALLET)));
-    tableLines.push(
-      pad(c.muted('Σ USD'), COL_TOKEN) +
-      pad(c.long.bold(`$${totalFlashUsd.toFixed(2)}`), COL_FLASH) +
-      c.long.bold(`$${totalWalletUsd.toFixed(2)}`),
-    );
+    void totalFlashUsd; void totalWalletUsd; // retained for potential future use
 
     // Each table line becomes its own card row with empty label so the accent
     // bar precedes free-form text without the 14-char label gutter.
@@ -1662,10 +1655,6 @@ export const magicReverse: ToolDefinition = {
     );
 
     const market = String(params.market).toUpperCase();
-    const oldSideUpper = String(params.side).toUpperCase();
-    const newSideUpper = result.newSide.toUpperCase();
-    const sideColor = result.newSide === 'long' ? c.long : c.short;
-    const subtitle = `${c.muted(oldSideUpper)} ${c.muted('→')} ${sideColor.bold(newSideUpper)} ${DOT} ${c.muted(`${leverage.toFixed(2)}x`)}`;
     const liq = result.liquidationPrice > 0 ? c.warn(`$${result.liquidationPrice.toFixed(4)}`) : c.muted('—');
 
     return {
@@ -1673,7 +1662,12 @@ export const magicReverse: ToolDefinition = {
       message: renderCard({
         status: 'Position Reversed',
         tone: 'info',
-        subtitle: `${c.primary.bold(market)}  ${subtitle}`,
+        // Same shape as open/close cards — `SOL · SHORT · 2x` — so the
+        // three trade-card variants visually match. The previous
+        // `LONG → SHORT` variant tried to encode the flip in the
+        // subtitle but the status line ("Position Reversed") already
+        // carries that meaning.
+        subtitle: marketHeader(market, result.newSide, leverage),
         columns: 1,
         rows: [
           { label: 'Entry',       value: c.primary(`$${result.entryPrice.toFixed(4)}`) },

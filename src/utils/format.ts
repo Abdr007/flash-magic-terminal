@@ -54,9 +54,11 @@ export function formatPercent(value: number): string {
 
 export function formatLatency(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '—';
-  if (ms < 1) return `${(ms * 1000).toFixed(0)}µs`;
-  if (ms < 1000) return `${ms.toFixed(0)}ms`;
-  return `${(ms / 1000).toFixed(2)}s`;
+  // Always seconds with 2 decimals — uniform with `latencyPill` so
+  // dashboards mixing both don't show different units side-by-side.
+  // Beyond 10s we drop to 1 decimal (header noise).
+  const seconds = ms / 1000;
+  return ms < 10_000 ? `${seconds.toFixed(2)}s` : `${seconds.toFixed(1)}s`;
 }
 
 export function formatDuration(ms: number): string {

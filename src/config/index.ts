@@ -424,6 +424,11 @@ export function loadConfig(): MagicConfig {
     maxPositionSize: safeEnvNumber('MAX_POSITION_SIZE', file.max_position_size ?? 0),
     maxLeverage: safeEnvNumber('MAX_LEVERAGE', file.max_leverage ?? 0),
     maxTradesPerMinute: safeEnvNumber('MAX_TRADES_PER_MINUTE', file.max_trades_per_minute ?? 10),
-    minDelayBetweenTradesMs: safeEnvNumber('MIN_DELAY_BETWEEN_TRADES_MS', file.min_delay_between_trades_ms ?? 1000),
+    // Default 0 — manual REPL users hit this constantly when they run
+    // open→reverse or open→close back-to-back. The MAX_TRADES_PER_MINUTE
+    // cap (default 10/min) is the real anti-runaway protection;
+    // requiring 1s between every trade adds friction without adding
+    // safety. Agents that want a cooldown can set this explicitly.
+    minDelayBetweenTradesMs: safeEnvNumber('MIN_DELAY_BETWEEN_TRADES_MS', file.min_delay_between_trades_ms ?? 0),
   };
 }

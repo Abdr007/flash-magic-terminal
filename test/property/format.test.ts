@@ -118,10 +118,11 @@ describe('formatLatency', () => {
     }));
   });
 
-  it('uses µs for < 1ms, ms for < 1s, s for ≥ 1s', () => {
-    expect(formatLatency(0.5)).toMatch(/µs$/);
-    expect(formatLatency(500)).toMatch(/ms$/);
-    expect(formatLatency(1500)).toMatch(/s$/);
+  it('always renders as decimal seconds (uniform with latencyPill)', () => {
+    expect(formatLatency(0.5)).toMatch(/s$/);
+    expect(formatLatency(500)).toMatch(/^0\.50s$/);
+    expect(formatLatency(1500)).toMatch(/^1\.50s$/);
+    expect(formatLatency(60)).toMatch(/^0\.06s$/);
   });
 });
 

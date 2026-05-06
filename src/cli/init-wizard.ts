@@ -144,7 +144,7 @@ function renderEnv(a: WizardAnswers): string {
   lines.push('MAX_POSITION_SIZE=0');
   lines.push('MAX_LEVERAGE=20');
   lines.push('MAX_TRADES_PER_MINUTE=10');
-  lines.push('MIN_DELAY_BETWEEN_TRADES_MS=1000');
+  lines.push('MIN_DELAY_BETWEEN_TRADES_MS=0');
   lines.push('');
   lines.push('# UX — set to true ONLY if you fully trust your prompts.');
   lines.push('MAGIC_AUTO_CONFIRM=false');

@@ -15,7 +15,7 @@
 // the heavy ones dynamic instead so `magic --version` exits in ~80 ms
 // (Node startup) rather than ~180 ms (full SDK + web3.js + decimal +
 // figlet + ER router config).
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.stdout.write(`${VERSION}\n`);
   process.exit(0);

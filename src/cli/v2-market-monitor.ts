@@ -567,17 +567,13 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       counts.closed ? `${c.faint('○')} ${c.faint(`Closed (${counts.closed})`)}` : '',
     ].filter(Boolean).join('  ');
 
-    const totalOi = rows.reduce((s, r) => s + (Number.isFinite(r.totalOi) ? r.totalOi : 0), 0);
-    const totalVol = rows.reduce((s, r) => s + (Number.isFinite(r.volume24hUsd) ? r.volume24hUsd : 0), 0);
-    const totalsLine =
-      `${c.muted('Σ OI')} ${formatUsd(totalOi)}  ${c.faint('·')}  ` +
-      `${c.muted('Σ 24h vol')} ${formatUsd(totalVol)}`;
-
-    // Footer is a single line — totals on the left, session distribution on
-    // the right. The leading blank line provides visual separation in lieu of
-    // a horizontal rule (one fewer divider, more breathing room).
+    // Footer = session distribution only. Totals row removed: the
+    // aggregated OI / 24h-volume numbers were misleading because they
+    // mixed real per-row values with a few rows where the indexer
+    // returned a flat fallback, producing apparently-real but actually-
+    // synthetic totals. Per-row data is what traders look at anyway.
     lines.push('');
-    lines.push(`  ${totalsLine}    ${c.faint('·')}    ${sessParts}`);
+    lines.push(`  ${sessParts}`);
 
     return lines;
   };

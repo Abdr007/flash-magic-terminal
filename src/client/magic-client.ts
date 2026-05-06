@@ -905,6 +905,14 @@ export class MagicTradeClient {
       }
 
       const sig = await this.sendErIxs(ixs, additionalSigners, 'magic.openPosition');
+      // Chain-truth check — fastConfirm returns on submit, but if the
+      // program has already rejected the tx by the time we ask (~80ms
+      // window typically), we want to know NOW and throw, NOT show a
+      // green "POSITION OPENED" card and let a background watcher fire
+      // a `did NOT land` warning 2s later. Single getTransaction call,
+      // budgeted to 1.5s — anything not visible by then is genuinely
+      // pending and we let the caller treat the open as optimistic.
+      await this.assertErSigDidNotFail(sig, 1500);
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1181,78 +1189,55 @@ export class MagicTradeClient {
       throw new Error(rate.reason);
     }
 
-    // Atomic reverse (close + open in same tx) only works when the user has
-    // ≥ collateralAmount free in the basket BEFORE the close — the program
-    // parks freed collateral as `pendingCredits` which only `settle` drains
-    // back to `deposits`. Within a single tx the open's preflight still sees
-    // the closed position's debit, so atomic fails with InsufficientAvailable
-    // -Balance whenever the user is reusing the SAME collateral.
+    // Atomic reverse (close + open in same tx) is the fast path — one
+    // signature, one rate-limit charge, no race window between close and
+    // open. We used to pre-check `getAvailableBalances()` to decide
+    // whether atomic was safe, but that read added ~150 ms cold to every
+    // reverse and was redundant with the program's own preflight.
     //
-    // Pre-check by reading the basket. If atomic is unsafe, fall back to the
-    // two-tx flipPosition — slower (~1.5s) but always lands.
+    // The new approach: just attempt atomic. If the program rejects
+    // with `InsufficientAvailableBalance`, fall back to the two-tx
+    // `flipPosition` path. Worst case is +~50–100 ms (a failed atomic
+    // submit before the fallback), but the happy path saves a full RPC
+    // roundtrip every time. Most reverses are happy-path.
     //
-    // The try/catch around the BALANCE READ is narrow on purpose: a balance
-    // read failure is a recoverable hint (we just attempt atomic anyway), but
-    // a `flipPosition` failure must NOT be swallowed — it would silently
-    // leave the user half-reversed (closed but not reopened). flipPosition
-    // is therefore awaited OUTSIDE the catch.
-    let balances: Awaited<ReturnType<typeof this.getAvailableBalances>> | null = null;
-    try {
-      balances = await this.getAvailableBalances();
-    } catch (err) {
-      log.debug('magic-client', `reverse pre-check failed (${getErrorMessage(err)}); attempting atomic`);
-      balances = null;
-    }
-    if (balances) {
-      const stableAvail = balances.get('USDC')?.available ?? 0;
-      if (stableAvail < collateralAmount) {
-        log.info(
-          'magic-client',
-          `reverse: atomic unsafe (avail=$${stableAvail.toFixed(2)} < coll=$${collateralAmount}), ` +
-          `falling back to two-tx flip`,
+    // The fallback is also awaited bare — its errors must propagate so
+    // the user sees real causes instead of a silent half-reverse (closed
+    // but not reopened).
+    const tryFlipFallback = async () => {
+      const flip = await this.flipPosition(market, currentSide, collateralAmount, leverage);
+      const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
+      const oraclePrice = this.cachedOraclePrice(targetSymbol)
+        ?? (await this.fetchOraclePrice(targetSymbol).catch(() => 0));
+      // Prefer the REAL liquidation price from the chain — the new position
+      // is on-chain after `flipPosition`, so a quick getPositions() lookup
+      // gives us the program-computed liq instead of the haircut estimate.
+      let liq = 0;
+      try {
+        const positions = await this.getPositions();
+        const match = positions.find((p) =>
+          p.market.toUpperCase() === targetSymbol &&
+          String(p.side).toLowerCase() === (newSide === TradeSide.Long ? 'long' : 'short'),
         );
-        // flipPosition is awaited bare — any error propagates so the caller
-        // sees the actual cause (auth, rate-limit, on-chain reject, …).
-        const flip = await this.flipPosition(market, currentSide, collateralAmount, leverage);
-        const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
-        const oraclePrice = this.cachedOraclePrice(targetSymbol)
-          ?? (await this.fetchOraclePrice(targetSymbol).catch(() => 0));
-        // Prefer the REAL liquidation price from the chain — the new position
-        // is on-chain after `flipPosition`, so a quick getPositions() lookup
-        // gives us the program-computed liq instead of the haircut estimate.
-        // Falls back to the linear estimate only if the lookup fails or the
-        // matching position can't be found (e.g. close-then-open hadn't yet
-        // propagated to the read path). Never throws — best-effort signal.
-        let liq = 0;
-        try {
-          const positions = await this.getPositions();
-          const match = positions.find((p) =>
-            p.market.toUpperCase() === targetSymbol &&
-            String(p.side).toLowerCase() === (newSide === TradeSide.Long ? 'long' : 'short'),
-          );
-          if (match && Number.isFinite(match.liquidationPrice) && match.liquidationPrice > 0) {
-            liq = match.liquidationPrice;
-          }
-        } catch { /* fall back below */ }
-        if (liq === 0 && oraclePrice > 0) {
-          // Linear estimate from `math.ts` — same invariants as the synth-
-          // quote path, so a future tuning of the haircut affects both
-          // call sites consistently.
-          liq = liquidationPriceEstimate(
-            oraclePrice,
-            leverage,
-            newSide === TradeSide.Long ? 'long' : 'short',
-          );
+        if (match && Number.isFinite(match.liquidationPrice) && match.liquidationPrice > 0) {
+          liq = match.liquidationPrice;
         }
-        return {
-          txSignature: flip.openSig,
-          newSide: flip.newSide,
-          entryPrice: oraclePrice,
-          liquidationPrice: liq,
-          sizeUsd,
-        };
+      } catch { /* fall back below */ }
+      if (liq === 0 && oraclePrice > 0) {
+        liq = liquidationPriceEstimate(
+          oraclePrice,
+          leverage,
+          newSide === TradeSide.Long ? 'long' : 'short',
+        );
       }
-    }
+      return {
+        txSignature: flip.openSig,
+        newSide: flip.newSide,
+        entryPrice: oraclePrice,
+        liquidationPrice: liq,
+        sizeUsd,
+      };
+    };
 
     const newSide: TradeSide = currentSide === TradeSide.Long ? TradeSide.Short : TradeSide.Long;
     const sdkCurrentSide = currentSide === TradeSide.Long ? Side.Long : Side.Short;
@@ -1336,8 +1321,25 @@ export class MagicTradeClient {
     const additionalSigners = [...closeIxs.additionalSigners, ...openIxs.additionalSigners];
     const lockKey = `${targetSymbol}:reverse`;
     this.acquireTradeLock(lockKey);
+    let atomicSig: string | null = null;
     try {
-      const sig = await this.sendErIxs(ixs, additionalSigners, 'magic.reverseAtomic');
+      try {
+        atomicSig = await this.sendErIxs(ixs, additionalSigners, 'magic.reverseAtomic');
+      } catch (err) {
+        // The program rejected the atomic close+open in a single tx —
+        // typically because the freed collateral is parked in
+        // `pendingCredits` and the open's preflight reads `available`
+        // before the close's effect propagates. Fall back to the slower
+        // two-tx path. Any other error propagates.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/InsufficientAvailableBalance|insufficient.*balance/i.test(msg)) {
+          log.info('magic-client', `reverse atomic rejected (${msg}); falling back to two-tx flip`);
+          // Release the lock BEFORE the fallback acquires its own.
+          this.releaseTradeLock(lockKey);
+          return await tryFlipFallback();
+        }
+        throw err;
+      }
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1349,17 +1351,20 @@ export class MagicTradeClient {
         sizeUsd,
         walletAddress: this.walletAddress,
         result: 'confirmed',
-        txSignature: sig,
+        txSignature: atomicSig,
       });
       return {
-        txSignature: sig,
+        txSignature: atomicSig,
         newSide,
         entryPrice: priceToNumber(quote.entryPrice),
         liquidationPrice: priceToNumber(quote.liquidationPrice),
         sizeUsd,
       };
     } finally {
-      this.releaseTradeLock(lockKey);
+      // Only release if we still hold it — the fallback path released early.
+      if (atomicSig !== null || this.activeTrades.has(lockKey)) {
+        try { this.releaseTradeLock(lockKey); } catch { /* already released */ }
+      }
     }
   }
 
@@ -2447,6 +2452,59 @@ export class MagicTradeClient {
       this.reads.bust('markets:');
       return result.signature;
     }
+  }
+
+  /**
+   * Foreground chain-truth check used by the `open` happy path. Polls the
+   * ER for the tx status with a small budget (default 1.5 s); throws if
+   * the program already returned an error, returns silently if the tx is
+   * confirmed clean OR if the budget elapsed without a status (genuinely
+   * pending — caller treats the open as optimistic and the background
+   * watcher will surface any later failure).
+   *
+   * The previous approach was "submit and trust" which produced confusing
+   * UX: the user saw `POSITION OPENED` in the same second the program
+   * actually rejected the tx, then 2 s later got a `did NOT land`
+   * warning — at which point they assumed the CLI had lied to them.
+   */
+  private async assertErSigDidNotFail(sig: string, budgetMs = 1500): Promise<void> {
+    const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
+    if (!erConn) return;
+    const start = Date.now();
+    let attempt = 0;
+    // ER block time is ~400 ms. Poll every 200 ms — typically resolves in
+    // 1-2 polls. Backs off if the ER router is slow so we don't hammer it.
+    while (Date.now() - start < budgetMs) {
+      attempt++;
+      try {
+        const status = await erConn.getSignatureStatuses([sig], { searchTransactionHistory: false });
+        const v = status.value[0];
+        if (v && v.err) {
+          // Program rejected. Pull logs for a friendlier message.
+          let friendly = `tx failed: ${JSON.stringify(v.err)}`;
+          try {
+            const tx = await erConn.getTransaction(sig, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
+            const logs = tx?.meta?.logMessages ?? [];
+            if (logs.length > 0) {
+              const synthErr = new Error(friendly);
+              (synthErr as unknown as { logs: string[] }).logs = logs;
+              friendly = mapSdkError(synthErr, 'open');
+            }
+          } catch { /* logs unavailable; keep raw err */ }
+          throw new Error(friendly);
+        }
+        if (v && v.confirmationStatus && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized')) {
+          return; // Clean confirm — fast path
+        }
+      } catch (err) {
+        // Re-throw OUR thrown failure; swallow getSignatureStatuses RPC errors.
+        if (err instanceof Error && /tx failed|InstructionError|AnchorError/i.test(err.message)) throw err;
+      }
+      await new Promise((r) => setTimeout(r, attempt < 3 ? 200 : 400));
+    }
+    // Budget elapsed — genuinely pending. Optimistic success; the
+    // background watcher will print a warning if it later turns out to
+    // have failed.
   }
 
   /**

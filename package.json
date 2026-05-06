@@ -1,6 +1,6 @@
 {
   "name": "flash-magic-terminal",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Sub-second perpetuals trading on Flash Magic Trade (MagicBlock ER) — a Bloomberg-grade on-chain trading terminal.",
   "type": "module",
   "main": "dist/index.js",
