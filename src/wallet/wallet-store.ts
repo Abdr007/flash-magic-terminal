@@ -370,11 +370,16 @@ export class WalletStore {
 
       if (registry.wallets.length > 0) {
         saveRegistry(registry);
-        console.log(
-          `  [Migration] Migrated ${registry.wallets.length} wallet(s) to new registry format.\n` +
-            `  Legacy wallet files in ~/.flash/wallets/ are no longer needed.\n` +
-            `  Consider re-importing wallets with "wallet import" to point to your original keypair files.\n`,
-        );
+        // Suppress under NO_DNA — agent JSON streams expect every stdout
+        // line to be a valid record, and a 3-line migration banner ahead
+        // of the first JSON record breaks line-buffered parsers.
+        if (!process.env.NO_DNA) {
+          console.log(
+            `  [Migration] Migrated ${registry.wallets.length} wallet(s) to new registry format.\n` +
+              `  Legacy wallet files in ~/.flash/wallets/ are no longer needed.\n` +
+              `  Consider re-importing wallets with "wallet import" to point to your original keypair files.\n`,
+          );
+        }
       }
     } catch {
       // Migration is best-effort — don't block startup

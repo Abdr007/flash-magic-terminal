@@ -18,7 +18,7 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import { BN } from '@coral-xyz/anchor';
 import { ToolDefinition, ToolContext, ToolResult, TradeSide } from '../types/index.js';
 import { MagicTradeClient } from '../client/magic-client.js';
-import { formatPrice, formatUsd } from '../utils/format.js';
+import { formatPrice, formatUsd, formatUsdExact } from '../utils/format.js';
 import { getErrorMessage } from '../utils/retry.js';
 import { readMagicHistory, recordMagicTrade } from '../security/magic-history.js';
 import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-health.js';
@@ -1091,11 +1091,13 @@ export const magicOpen: ToolDefinition = {
       }
 
       const rows = [
-        { label: 'Existing',   value: c.muted(`${formatUsd(existing.sizeUsd)} @ ${existing.leverage.toFixed(2)}x`) },
-        { label: 'Added size', value: c.long(`+${formatUsd(sizeUsd)}`) },
-        { label: 'Added coll', value: c.long(`+${formatUsd(collateral)}`) },
-        { label: 'New size',   value: c.primary.bold(formatUsd(newSize)) },
-        { label: 'New coll',   value: c.primary.bold(formatUsd(newColl)) },
+        // formatUsdExact for user-visible precise values — matches the
+        // pre-trade confirm preview rather than collapsing to K/M.
+        { label: 'Existing',   value: c.muted(`${formatUsdExact(existing.sizeUsd)} @ ${existing.leverage.toFixed(2)}x`) },
+        { label: 'Added size', value: c.long(`+${formatUsdExact(sizeUsd)}`) },
+        { label: 'Added coll', value: c.long(`+${formatUsdExact(collateral)}`) },
+        { label: 'New size',   value: c.primary.bold(formatUsdExact(newSize)) },
+        { label: 'New coll',   value: c.primary.bold(formatUsdExact(newColl)) },
         { label: 'New lev',    value: c.primary(`${newLev.toFixed(2)}x`) },
       ];
       if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
@@ -1148,12 +1150,15 @@ export const magicOpen: ToolDefinition = {
       rows.push({ label: 'Dist to Liq', value: distanceColor(`${distancePct.toFixed(2)}%`) });
     }
     rows.push(
-      { label: 'Size', value: chalk.bold(formatUsd(result.sizeUsd)) },
-      { label: 'Collateral', value: formatUsd(collateral) },
+      // formatUsdExact (no K/M/B collapse) so the post-trade card matches the
+      // pre-trade confirm preview — a user opening $5,432 collateral sees the
+      // same $5,432.00 in both places, never $5.43K.
+      { label: 'Size', value: chalk.bold(formatUsdExact(result.sizeUsd)) },
+      { label: 'Collateral', value: formatUsdExact(collateral) },
     );
     // Open fee from the canonical SDK quote — now wired through OpenPositionResult.
     if (typeof result.feeUsd === 'number' && result.feeUsd > 0) {
-      rows.push({ label: 'Open Fee', value: c.muted(formatUsd(result.feeUsd)) });
+      rows.push({ label: 'Open Fee', value: c.muted(formatUsdExact(result.feeUsd)) });
     }
     // Swap-required indicator — when the user paid in a token different from
     // the lock token, the program does an internal swap with extra slippage.
@@ -1647,8 +1652,8 @@ export const magicReverse: ToolDefinition = {
         rows: [
           { label: 'Entry',       value: c.primary(`$${result.entryPrice.toFixed(4)}`) },
           { label: 'Liquidation', value: liq },
-          { label: 'Size',        value: c.primary(formatUsd(result.sizeUsd)) },
-          { label: 'Collateral',  value: c.primary(formatUsd(collateral)) },
+          { label: 'Size',        value: c.primary(formatUsdExact(result.sizeUsd)) },
+          { label: 'Collateral',  value: c.primary(formatUsdExact(collateral)) },
         ],
         url: solscanTx(result.txSignature, client.network),
       }),
@@ -2807,6 +2812,12 @@ export function journalMagicTrade(
   const kp = context.walletManager.getKeypair();
   const network = (context.config.network ?? 'mainnet-beta') as 'mainnet-beta' | 'devnet';
   if (!kp || !details.txSignature) return;
+  // Reject sentinels — `'already-landed'` / `'expired-but-landed'` are NOT
+  // real signatures; writing them as txSignature would taint the journal
+  // with `expired-…` entries and produce broken Solscan links if the user
+  // ever re-renders history. Sentinels are detected via isRealSignature
+  // (sub-43 chars or any of the known sentinel constants).
+  if (!isRealSignature(details.txSignature)) return;
   recordMagicTrade({
     ts: new Date().toISOString(),
     type,

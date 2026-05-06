@@ -78,6 +78,36 @@ export interface SigningAuditEntry {
 const MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_SIGNING_HISTORY = 100;
 
+/**
+ * Strip credentials from any string in an audit entry. The same regex set
+ * `Logger.scrub` uses for log files — kept inline here because the audit
+ * log writes via `appendFileSync` directly, bypassing the logger pipeline.
+ */
+function scrubString(s: string): string {
+  let out = s;
+  // Embedded URL credentials (userinfo).
+  out = out.replace(/(https?:\/\/)([^/@\s]+)@/gi, (_m, scheme: string) => `${scheme}***@`);
+  // RPC api-key / token / secret query params.
+  out = out.replace(/([?&])(api[-_]?key|key|token|secret|auth)=([^&\s"']+)/gi,
+    (_m, p: string, q: string) => `${p}${q}=***`);
+  // Path-embedded tokens (QuickNode/Triton style — 16+ urlsafe chars).
+  out = out.replace(/(https?:\/\/[^/\s"']+\/)([A-Za-z0-9_-]{16,})(?=[/\s"']|$)/gi,
+    (_m, host: string) => `${host}***`);
+  // Telegram bot tokens.
+  out = out.replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>');
+  // Anthropic / Groq keys.
+  out = out.replace(/sk-ant-[A-Za-z0-9_-]{20,}/g, 'sk-ant-***');
+  out = out.replace(/gsk_[A-Za-z0-9_-]{20,}/g, 'gsk_***');
+  return out;
+}
+function scrubAuditEntry(entry: SigningAuditEntry): SigningAuditEntry {
+  return {
+    ...entry,
+    reason: entry.reason ? scrubString(entry.reason) : entry.reason,
+    // Tx signature is base58 — pass through (signatures are public anyway).
+  };
+}
+
 export class SigningGuard {
   private config: SigningGuardConfig;
   private signingTimestamps: number[] = [];
@@ -227,7 +257,13 @@ export class SigningGuard {
    * silently losing audit history.
    */
   logAudit(entry: SigningAuditEntry): void {
-    const line = JSON.stringify(entry) + '\n';
+    // Scrub credentials from the entry before serializing. The `reason`
+    // field routinely contains raw SDK / RPC error messages which embed
+    // RPC URLs (with `?api-key=...` queries or path-tokens), telegram bot
+    // tokens, and other secrets. Without this, every audit log entry from
+    // a failed RPC call leaks the operator's api key to disk.
+    const scrubbed = scrubAuditEntry(entry);
+    const line = JSON.stringify(scrubbed) + '\n';
     setImmediate(() => {
       try {
         if (existsSync(this.config.auditLogPath)) {

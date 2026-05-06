@@ -1428,12 +1428,12 @@ export class MagicTradeClient {
     if (!rate.allowed) {
       guard.logAudit({
         timestamp: new Date().toISOString(),
-        type: isStopLoss ? 'limit_order' : 'limit_order',
+        type: 'limit_order',
         market: targetSymbol,
         side,
         walletAddress: this.walletAddress,
         result: 'rate_limited',
-        reason: rate.reason,
+        reason: `${isStopLoss ? 'stop_loss' : 'take_profit'}: ${rate.reason}`,
       });
       throw new Error(rate.reason);
     }
