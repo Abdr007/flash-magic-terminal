@@ -47,16 +47,35 @@ export async function withSpinner<T>(
   const delay = opts.delayMs ?? DEFAULT_DELAY_MS;
   // `let` annotated explicitly so TS doesn't widen the initial `null` to `never`.
   let spinner: Ora | null = null;
-  // Spinner doesn't appear unless the work takes >= delayMs.
-  const timer = setTimeout(() => {
+  // Escalation hints: after 5s and 15s, swap the spinner label to tell the
+  // user what's actually happening. Without this, a 90-second tx-confirmation
+  // poll on a slow RPC reads as "the CLI is broken" — the user has no idea
+  // their RPC is rate-limited and the CLI is waiting on the wire.
+  const escalations: ReturnType<typeof setTimeout>[] = [];
+  const startSpinner = (): void => {
     spinner = ora({
       text: c.muted(label),
       spinner: 'dots12',
       color: 'cyan',
     }).start();
-  }, delay);
+    escalations.push(setTimeout(() => {
+      if (spinner) spinner.text = c.warn(`${label}  ${c.faint('· still waiting on the chain (RPC slow)')}`);
+    }, 5_000));
+    escalations.push(setTimeout(() => {
+      if (spinner) {
+        spinner.text =
+          c.warn(`${label}  `) +
+          c.faint('· hung > 15s — public RPC is rate-limited; ') +
+          c.cyan('rpc set <fast-url>') +
+          c.faint(' will fix this');
+      }
+    }, 15_000));
+  };
+  // Spinner doesn't appear unless the work takes >= delayMs.
+  const timer = setTimeout(startSpinner, delay);
   const stop = (): void => {
     clearTimeout(timer);
+    for (const t of escalations) clearTimeout(t);
     const s = spinner;
     if (s) s.stop();
   };

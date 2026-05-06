@@ -865,6 +865,26 @@ export class MagicTerminal {
       }),
     );
 
+    // Loud warning when the user is on the public Solana RPC. Public RPCs
+    // are rate-limited so aggressively that the polling-side of every L1 op
+    // hits "block height exceeded" before confirmation. We surface this
+    // BEFORE the user types their first command so they don't waste time
+    // wondering why deposits/withdraws/settles "fail".
+    if (/api\.(mainnet-beta|devnet)\.solana\.com/i.test(this.config.l1RpcUrl)) {
+      process.stdout.write([
+        '',
+        `  ${c.warn.bold('⚠  Public RPC detected')}  ${c.muted('— this will be slow.')}`,
+        `  ${c.muted('Public api.mainnet-beta.solana.com is rate-limited and times out polling for confirmations,')}`,
+        `  ${c.muted('which surfaces as "block height exceeded" on deposit / withdraw / settle.')}`,
+        '',
+        `  ${c.muted('Fix in ~60 seconds:')}`,
+        `     1. ${c.muted('Get a free key from')} ${c.cyan('helius.dev')} ${c.muted('/')} ${c.cyan('quicknode.com')} ${c.muted('/')} ${c.cyan('triton.one')}`,
+        `     2. ${c.teal.bold('rpc set https://<your-rpc-url>')}    ${c.muted('# persists to ~/.magic/config.json')}`,
+        `     3. ${c.teal.bold('rpc test')}                          ${c.muted('# verify latency drops to ~50–150ms')}`,
+        '',
+      ].join('\n'));
+    }
+
     // Pre-warm the SDK client so the first trade is fast.
     if (this.walletManager.isConnected) {
       const kp = this.walletManager.getKeypair();
