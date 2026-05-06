@@ -21,6 +21,7 @@ import { prewarmMagicClient, shutdownMagicClients, journalMagicTrade } from '../
 import { WalletManager } from '../wallet/walletManager.js';
 import { initSigningGuard } from '../security/signing-guard.js';
 import { initLogger, getLogger, LogLevel } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 import { renderSession } from './banner.js';
 import { interpretCommand, configureSymbols } from './interpreter.js';
 import { c, latencyPill, BRAND_NAME_UPPER } from './magic-theme.js';
@@ -489,7 +490,7 @@ function parseCommand(line: string, config: MagicConfig): ParsedCommand | null {
   try {
     flex = interpretCommand(line, config);
   } catch (err) {
-    if (/disambiguate/i.test((err as Error).message)) throw err;
+    if (/disambiguate/i.test(getErrorMessage(err))) throw err;
     flex = null;
   }
   if (flex) return flex;
@@ -678,6 +679,13 @@ export class MagicTerminal {
   private context: ToolContext;
   private rl: Interface;
   private processing = false;
+  /**
+   * Tracks the last command's failure state. The interactive REPL never
+   * reads it (errors are surfaced inline + we keep going), but the
+   * one-shot path (`runOnce`) uses it to set the process exit code.
+   * Reset to `false` at the top of every `handle()`.
+   */
+  private lastFailed = false;
 
   constructor(config: MagicConfig, walletManager: WalletManager) {
     this.config = config;
@@ -915,7 +923,7 @@ export class MagicTerminal {
           lines.push(`  ${c.warn('  swap')}      ${collateralToken} → ${preview.lockSymbol} (extra slippage)`);
         }
       } catch (err) {
-        lines.push(`  ${c.muted('preview unavailable: ')}${(err as Error).message}`);
+        lines.push(`  ${c.muted('preview unavailable: ')}${getErrorMessage(err)}`);
         lines.push(`  ${c.muted('market    ')} ${market} ${sideStr.toUpperCase()} ${leverage}×`);
         lines.push(`  ${c.muted('collateral')} ${collateral} ${collateralToken}`);
       }
@@ -939,6 +947,7 @@ export class MagicTerminal {
   }
 
   private async handle(line: string): Promise<void> {
+    this.lastFailed = false;
     const lower = line.toLowerCase();
     if (lower === 'help' || lower === '?') {
       process.stdout.write(renderHelp(this.engine));
@@ -1041,17 +1050,38 @@ export class MagicTerminal {
       // Ambiguous fuzzy match — show the candidates so the user can retype
       // unambiguously. Better to refuse than to route a trade to the wrong
       // asset.
+      this.lastFailed = true;
       const msg = err instanceof Error ? err.message : String(err);
-      process.stdout.write(`${chalk.red('ambiguous: ')}${msg}\n`);
+      if (process.env.NO_DNA) {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'error',
+          code: 'AMBIGUOUS',
+          message: msg,
+        }) + '\n');
+      } else {
+        process.stdout.write(`${chalk.red('ambiguous: ')}${msg}\n`);
+      }
       return;
     }
     if (!parsed) {
+      this.lastFailed = true;
       const firstTok = line.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
       const suggestion = firstTok ? nearestVerb(firstTok) : null;
-      const hint = suggestion
-        ? ` ${c.muted('— did you mean')} ${c.teal.bold(suggestion)}${c.muted('?')}`
-        : ` ${c.muted("type 'help' to see commands")}`;
-      process.stdout.write(`${chalk.red('unknown command: ')}${line}${hint}\n`);
+      if (process.env.NO_DNA) {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'error',
+          code: 'UNKNOWN_COMMAND',
+          message: `unknown command: ${line}`,
+          ...(suggestion ? { suggestion } : {}),
+        }) + '\n');
+      } else {
+        const hint = suggestion
+          ? ` ${c.muted('— did you mean')} ${c.teal.bold(suggestion)}${c.muted('?')}`
+          : ` ${c.muted("type 'help' to see commands")}`;
+        process.stdout.write(`${chalk.red('unknown command: ')}${line}${hint}\n`);
+      }
       return;
     }
 
@@ -1061,8 +1091,27 @@ export class MagicTerminal {
     // fast trading flow this terminal targets, but a power user trading from
     // a shared host or via paste is one env var away from a real preview step.
     if (!this.config.autoConfirm && SIGNING_VERBS.has(parsed.alias)) {
+      // NO_DNA agent mode: the spec says "never prompt — fail or use sensible
+      // defaults". With autoConfirm=false, "fail" is the only safe default
+      // (the alternative would be auto-signing without preview, which is
+      // exactly what the user opted out of). Tell the agent why explicitly.
+      if (process.env.NO_DNA) {
+        this.lastFailed = true;
+        const errLine = JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'error',
+          alias: parsed.alias,
+          code: 'CONFIRM_REQUIRED',
+          message:
+            'autoConfirm is false and NO_DNA blocks interactive prompts. ' +
+            'Set MAGIC_AUTO_CONFIRM=true to allow agent-driven signing.',
+        });
+        process.stderr.write(errLine + '\n');
+        return;
+      }
       const proceed = await this.confirmTrade(parsed);
       if (!proceed) {
+        this.lastFailed = true;
         process.stdout.write(c.muted('  cancelled.\n'));
         return;
       }
@@ -1073,22 +1122,51 @@ export class MagicTerminal {
     try {
       result = await this.engine.dispatch(parsed.alias, parsed.params, this.context);
     } catch (err) {
+      this.lastFailed = true;
       const msg = err instanceof Error ? err.message : String(err);
-      process.stdout.write(`${chalk.red('error: ')}${msg}\n`);
+      if (process.env.NO_DNA) {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'error',
+          alias: parsed.alias,
+          message: msg,
+        }) + '\n');
+      } else {
+        process.stdout.write(`${chalk.red('error: ')}${msg}\n`);
+      }
       return;
     }
+    if (!result.success) this.lastFailed = true;
 
     const elapsed = Date.now() - startedAt;
-    const head = result.success ? '' : chalk.red('error: ');
-    let resultMessage = result.message;
-    // When Zod rejects params, append a one-line usage hint so the user knows
-    // exactly what shape the command wants instead of decoding the raw error.
-    if (!result.success && /Invalid parameters/i.test(result.message)) {
-      const hint = USAGE_HINTS[parsed.alias];
-      if (hint) resultMessage += `\n${c.muted('  usage: ')}${c.teal.bold(hint)}`;
+    if (process.env.NO_DNA) {
+      // Structured JSON for agents — stable shape, ISO timestamp, both
+      // human-readable message and structured data preserved. Streamed on
+      // stdout so the line buffer can be split on `\n` by the caller.
+      const record = {
+        ts: new Date().toISOString(),
+        kind: 'result',
+        alias: parsed.alias,
+        success: result.success,
+        message: result.message,
+        elapsedMs: elapsed,
+        ...(result.txSignature ? { txSignature: result.txSignature } : {}),
+        ...(result.data ? { data: result.data } : {}),
+      };
+      process.stdout.write(JSON.stringify(record) + '\n');
+    } else {
+      const head = result.success ? '' : chalk.red('error: ');
+      let resultMessage = result.message;
+      // When Zod rejects params, append a one-line usage hint so the user
+      // knows exactly what shape the command wants instead of decoding the
+      // raw error.
+      if (!result.success && /Invalid parameters/i.test(result.message)) {
+        const hint = USAGE_HINTS[parsed.alias];
+        if (hint) resultMessage += `\n${c.muted('  usage: ')}${c.teal.bold(hint)}`;
+      }
+      process.stdout.write(`${head}${resultMessage}\n`);
+      process.stdout.write(`${c.muted('  → ')}${latencyPill(elapsed)}\n`);
     }
-    process.stdout.write(`${head}${resultMessage}\n`);
-    process.stdout.write(`${c.muted('  → ')}${latencyPill(elapsed)}\n`);
 
     // Update session stats for trade-y verbs.
     if (result.success && (parsed.alias === 'open' || parsed.alias === 'close')) {
@@ -1201,7 +1279,7 @@ export class MagicTerminal {
         } catch { /* ignore */ }
         process.stdout.write(`  ${c.long('✔')} ${c.primary('Switched to')} ${c.primary.bold(match)}  ${c.muted(shortAddress(info.address))}\n`);
       } catch (err) {
-        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+        process.stdout.write(`  ${c.short('✖')} ${c.muted(getErrorMessage(err))}\n`);
       }
       return;
     }
@@ -1247,7 +1325,7 @@ export class MagicTerminal {
           process.stdout.write(`  ${c.muted(t.symbol.padEnd(10))} ${c.primary(t.amount.toString())}\n`);
         }
       } catch (err) {
-        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+        process.stdout.write(`  ${c.short('✖')} ${c.muted(getErrorMessage(err))}\n`);
       }
       return;
     }
@@ -1347,7 +1425,7 @@ export class MagicTerminal {
         process.stdout.write(`  ${c.long('✔')} ${c.primary('Primary RPC')}  ${c.muted(maskRpcUrl(url))}\n`);
         if (!switched) process.stdout.write(`  ${c.muted('(was already active)')}\n`);
       } catch (err) {
-        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+        process.stdout.write(`  ${c.short('✖')} ${c.muted(getErrorMessage(err))}\n`);
       }
       return;
     }
@@ -1373,7 +1451,7 @@ export class MagicTerminal {
         process.stdout.write(`  ${c.long('✔')} ${c.primary('Added')}  ${c.muted(maskRpcUrl(url))}\n`);
         process.stdout.write(`  ${c.muted(`${mgr.totalEndpoints} endpoints configured`)}\n`);
       } catch (err) {
-        process.stdout.write(`  ${c.short('✖')} ${c.muted((err as Error).message)}\n`);
+        process.stdout.write(`  ${c.short('✖')} ${c.muted(getErrorMessage(err))}\n`);
       }
       return;
     }
@@ -1402,6 +1480,73 @@ export class MagicTerminal {
     }
 
     process.stdout.write(`  ${c.muted('unknown:')} ${c.cyan(`rpc ${sub}`)}. ${c.muted('try')} ${c.cyan('rpc status | list | test | set <url> | add <url> | remove <url>')}\n`);
+  }
+
+  /**
+   * Non-interactive entry — execute one command line and return an exit
+   * code (0 success, 1 failure). Used by the one-shot CLI mode in
+   * `src/index.ts` and by external automation that imports this class
+   * directly. Skips banner / readline / prompt entirely.
+   *
+   * Honors NO_DNA: in agent mode the dispatch's success/error output is
+   * already JSON, so this method's return value is the only side channel
+   * the caller needs.
+   */
+  async runOnce(line: string): Promise<number> {
+    initLogger({
+      logFile: join(homedir(), '.magic', 'magic.log'),
+      level: process.env.NO_DNA ? LogLevel.Debug : LogLevel.Info,
+    });
+    initSigningGuard({
+      maxCollateralPerTrade: this.config.maxCollateralPerTrade,
+      maxPositionSize: this.config.maxPositionSize,
+      maxLeverage: this.config.maxLeverage,
+      maxTradesPerMinute: this.config.maxTradesPerMinute,
+      minDelayBetweenTradesMs: this.config.minDelayBetweenTradesMs,
+    });
+    // Pre-warm the SDK client so the first dispatch doesn't pay cold-start
+    // cost. Keypair must be loaded first — the runOneShot caller does that.
+    if (this.walletManager.isConnected) {
+      const kp = this.walletManager.getKeypair();
+      if (kp) {
+        try {
+          prewarmMagicClient({
+            walletKeypair: kp,
+            network: this.config.network,
+            poolName: this.config.poolName,
+            erEndpoint: this.config.erRpcUrl,
+            l1Url: this.config.l1RpcUrl,
+            programIdOverride: this.config.programIdOverride,
+            prioritizationFee: this.config.computeUnitPrice,
+            fastConfirm: this.config.fastConfirm,
+          });
+        } catch { /* best-effort */ }
+      }
+    }
+    // Resolve the symbol set so the interpreter's fuzzy match works.
+    try {
+      const { symbols, aliases } = getMagicSymbolSet(this.config.network, this.config.poolName);
+      configureSymbols(symbols, aliases.entries());
+    } catch { /* fall through */ }
+    try {
+      await this.handle(line);
+      // handle() catches dispatch errors internally and surfaces them via
+      // stderr/stdout. Use the lastFailed flag (set by every error path in
+      // handle) to propagate the right exit code to the shell.
+      return this.lastFailed ? 1 : 0;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (process.env.NO_DNA) {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'error',
+          message: msg,
+        }) + '\n');
+      } else {
+        process.stderr.write(`${chalk.red('error: ')}${msg}\n`);
+      }
+      return 1;
+    }
   }
 
   /** Tear down all background timers + cached clients. */

@@ -53,6 +53,8 @@ ${c.cyan('ENVIRONMENT')}
   MIN_DELAY_BETWEEN_TRADES_MS    min spacing between signs (default: 1000)
   MAGIC_LOG_LEVEL                debug | info | warn | error
   MAGIC_LOG_FORMAT               text | json
+  NO_DNA                         agent mode (https://no-dna.org) — emit JSON,
+                                 skip ASCII art, never prompt, debug-verbose
 
 ${c.cyan('FILES')}
   ~/.magic/magic.log             rotating debug log (10 MB)
@@ -61,6 +63,32 @@ ${c.cyan('FILES')}
 
 `);
 }
+
+/**
+ * Verbs that, when passed as the first positional argument, run the CLI in
+ * one-shot mode instead of opening the REPL. Mirrors `git status`,
+ * `gh pr list` etc. — the natural CLI pattern. A bare `magic` still opens
+ * the interactive terminal.
+ *
+ * The set is intentionally a superset of what `parseCommand` accepts so
+ * agents can invoke any tool. `wallet`, `rpc`, `kill`, `resume`, `monitor`,
+ * `clear`, `exit`, `help`, `?` are interactive-only and not listed here.
+ */
+const ONE_SHOT_VERBS = new Set<string>([
+  // Read-only
+  'portfolio', 'positions', 'status', 'inspect', 'markets', 'delegation',
+  'vault', 'account', 'acc', 'price', 'orders', 'history', 'trades',
+  'journal', 'dashboard', 'alerts', 'er-health', 'er', 'health', 'verify',
+  'withdraw-status', 'faucet',
+  // Trading (NO_DNA users must set MAGIC_AUTO_CONFIRM=true to allow these)
+  'open', 'o', 'close', 'reverse', 'increase', 'partial-close', 'partial',
+  'add-collateral', 'add', 'remove-collateral', 'remove',
+  'limit', 'place-limit',
+  'cancel', 'cancel-limit', 'cancel-trigger',
+  'trigger', 'trigger-order', 'tp', 'sl', 'set',
+  'liquidate', 'close-all', 'closeall',
+  'setup', 'deposit', 'withdraw', 'withdraw-watch', 'settle',
+]);
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -73,7 +101,20 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  initLogger({ level: LogLevel.Info });
+  // One-shot mode: first arg is a known verb → execute and exit. Agent-friendly
+  // flow: NO_DNA forces JSON output (handled in MagicTerminal.handle), no
+  // banner, no prompts, no REPL. Default wallet must be configured.
+  const firstTok = args[0]?.toLowerCase();
+  const oneShot = !!firstTok && ONE_SHOT_VERBS.has(firstTok);
+  if (oneShot) {
+    await runOneShot(args);
+    return; // runOneShot calls process.exit
+  }
+
+  // NO_DNA: agents need more context, not less — bump default to debug.
+  // The user can still override via MAGIC_LOG_LEVEL.
+  const defaultLevel = process.env.NO_DNA ? LogLevel.Debug : LogLevel.Info;
+  initLogger({ level: defaultLevel });
   const logger = getLogger();
 
   let config;
@@ -156,7 +197,149 @@ async function main(): Promise<void> {
   process.exit(0);
 }
 
+/**
+ * Non-interactive one-shot dispatcher.
+ *
+ * Boot just enough infrastructure to run a single command, then exit with
+ * code 0 on success / 1 on failure. In NO_DNA mode every line on stdout is
+ * a JSON record (banner suppressed, dispatch emits structured JSON).
+ *
+ * Wallet selection is non-interactive — uses the registry's `defaultWallet`
+ * or `MAGIC_WALLET_PATH`. If neither is available, the function emits a
+ * single error JSON and exits 1.
+ */
+async function runOneShot(args: string[]): Promise<void> {
+  const isAgent = !!process.env.NO_DNA;
+  const fail = (code: string, message: string): never => {
+    if (isAgent) {
+      process.stderr.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'error',
+        code,
+        message,
+      }) + '\n');
+    } else {
+      process.stderr.write(`${chalk.red('error: ')}${message}\n`);
+    }
+    process.exit(1);
+  };
+
+  const defaultLevel = isAgent ? LogLevel.Debug : LogLevel.Info;
+  initLogger({ level: defaultLevel });
+
+  let config: ReturnType<typeof loadConfig>;
+  try { config = loadConfig(); }
+  catch (err) {
+    fail('CONFIG', err instanceof Error ? err.message : String(err));
+  }
+
+  const { loadBackupL1Rpcs } = await import('./config/index.js');
+  const { RpcManager, setRpcManager } = await import('./network/rpc-manager.js');
+  const allL1Urls = [config!.l1RpcUrl, ...loadBackupL1Rpcs().filter((u) => u !== config!.l1RpcUrl)];
+  const rpcManager = new RpcManager(allL1Urls);
+  setRpcManager(rpcManager);
+
+  const walletManager = new WalletManager(rpcManager.connection);
+  rpcManager.setConnectionChangeCallback((conn) => walletManager.setConnection(conn));
+
+  // Resolve a wallet without prompting — registry default → MAGIC_WALLET_PATH → fail.
+  const { WalletStore } = await import('./wallet/wallet-store.js');
+  const store = new WalletStore();
+  const defaultName = store.getDefault();
+  let walletPath: string | null = null;
+  if (defaultName) {
+    try { walletPath = store.getWalletPath(defaultName); }
+    catch { /* fall through to env */ }
+  }
+  if (!walletPath && config!.walletPath) walletPath = config!.walletPath;
+  if (!walletPath) {
+    fail(
+      'NO_WALLET',
+      'No default wallet. Set one with `magic` (interactive) or set MAGIC_WALLET_PATH=/abs/path/to/keypair.json.',
+    );
+  }
+  try {
+    walletManager.loadFromFile(walletPath!);
+  } catch (err) {
+    fail('WALLET_LOAD', err instanceof Error ? err.message : String(err));
+  }
+
+  // Install fatal handlers for one-shot — emit JSON to stderr, zero key, exit 1.
+  process.on('uncaughtException', (err) => {
+    if (isAgent) {
+      process.stderr.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'fatal',
+        message: err.message,
+        stack: err.stack,
+      }) + '\n');
+    } else {
+      process.stderr.write(`${chalk.red('fatal: ')}${err.message}\n`);
+    }
+    try { walletManager.disconnect(); } catch { /* ignore */ }
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    if (isAgent) {
+      process.stderr.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'unhandled-rejection',
+        message: msg,
+      }) + '\n');
+    }
+  });
+  process.on('SIGPIPE', () => {
+    try { walletManager.disconnect(); } catch { /* ignore */ }
+    process.exit(0);
+  });
+
+  // Build the terminal but DON'T enter the REPL — call handle() once.
+  const terminal = new MagicTerminal(config!, walletManager);
+  // Prep the engine + signing guard exactly as start() would.
+  const { initSigningGuard } = await import('./security/signing-guard.js');
+  initSigningGuard({
+    maxCollateralPerTrade: config!.maxCollateralPerTrade,
+    maxPositionSize: config!.maxPositionSize,
+    maxLeverage: config!.maxLeverage,
+    maxTradesPerMinute: config!.maxTradesPerMinute,
+    minDelayBetweenTradesMs: config!.minDelayBetweenTradesMs,
+  });
+
+  // Reconstruct the original command line so the existing handle() parses
+  // it the same way the REPL would. Quote args containing spaces.
+  const line = args.map((a) => a.includes(' ') ? `"${a}"` : a).join(' ');
+  let exitCode = 0;
+  try {
+    // handle() is private — invoke through a public shim. The terminal
+    // exposes `runOnce` for this purpose.
+    exitCode = await terminal.runOnce(line);
+  } catch (err) {
+    if (isAgent) {
+      process.stderr.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      }) + '\n');
+    } else {
+      process.stderr.write(`${chalk.red('error: ')}${err instanceof Error ? err.message : String(err)}\n`);
+    }
+    exitCode = 1;
+  } finally {
+    try { await terminal.shutdown(); } catch { /* ignore */ }
+  }
+  process.exit(exitCode);
+}
+
 main().catch((err) => {
-  process.stdout.write(`${chalk.red('fatal: ')}${err instanceof Error ? err.message : String(err)}\n`);
+  if (process.env.NO_DNA) {
+    process.stderr.write(JSON.stringify({
+      ts: new Date().toISOString(),
+      kind: 'fatal',
+      message: err instanceof Error ? err.message : String(err),
+    }) + '\n');
+  } else {
+    process.stderr.write(`${chalk.red('fatal: ')}${err instanceof Error ? err.message : String(err)}\n`);
+  }
   process.exit(1);
 });

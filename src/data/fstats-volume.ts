@@ -14,6 +14,7 @@
  */
 
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 const FSTATS_BASE = 'https://fstats.io/api/v1';
 const CACHE_TTL_MS = 60_000;
@@ -78,7 +79,7 @@ class FstatsVolumeService {
       if (this.failureCount >= FstatsVolumeService.MAX_FAILURES) {
         this.nextRetryAt = Date.now() + FstatsVolumeService.FAILURE_BACKOFF_MS;
       }
-      getLogger().debug('fstats-volume', `fetch failed: ${(err as Error).message}`);
+      getLogger().debug('fstats-volume', `fetch failed: ${getErrorMessage(err)}`);
       return this.cache?.volumes ?? new Map();
     }
   }

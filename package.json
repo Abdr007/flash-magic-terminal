@@ -4,15 +4,34 @@
   "description": "Sub-second perpetuals trading on Flash Magic Trade (MagicBlock ER) — a Bloomberg-grade on-chain trading terminal.",
   "type": "module",
   "main": "dist/index.js",
+  "types": "dist/sdk.d.ts",
   "bin": {
     "magic": "dist/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js",
+      "default": "./dist/sdk.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "import": "./dist/sdk.js",
+      "default": "./dist/sdk.js"
+    },
+    "./cli": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
   },
   "files": [
     "dist",
     ".env.example",
     "README.md",
     "LICENSE",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "SKILL.md"
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/index.js",

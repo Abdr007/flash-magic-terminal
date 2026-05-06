@@ -21,6 +21,7 @@ import { getPythService } from '../data/pyth-prices.js';
 import { getFstatsVolumeService } from '../data/fstats-volume.js';
 import { getVolumeIndexer } from '../data/volume-indexer.js';
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 interface MonitorDeps {
   rl: Interface;
@@ -584,8 +585,8 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     initialRows = await fetchData();
   } catch (err) {
     renderer.leaveAltScreen();
-    getLogger().warn('v2-monitor', `initial fetch failed: ${(err as Error).message}`);
-    process.stdout.write(chalk.red(`  Failed to fetch market data: ${(err as Error).message}\n`));
+    getLogger().warn('v2-monitor', `initial fetch failed: ${getErrorMessage(err)}`);
+    process.stdout.write(chalk.red(`  Failed to fetch market data: ${getErrorMessage(err)}\n`));
     if (process.stdin.isTTY) process.stdin.setRawMode(wasRaw ?? false);
     deps.rl.resume();
     return;

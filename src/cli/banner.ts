@@ -24,8 +24,12 @@ try {
 const flashGradient = gradient([BRAND.teal, BRAND.cyan, BRAND.yellow]);
 
 // Honor NO_COLOR + non-TTY (piping/CI) — gradient-string emits raw ANSI even when
-// chalk has been disabled, so we must gate it ourselves.
-const useColor = !process.env.NO_COLOR && process.stdout.isTTY;
+// chalk has been disabled, so we must gate it ourselves. Also honor NO_DNA
+// (agent mode) — agents have no use for tinted ASCII art.
+const useColor =
+  !process.env.NO_COLOR &&
+  !process.env.NO_DNA &&
+  process.stdout.isTTY;
 const tint = (line: string): string => (useColor ? flashGradient(line) : line);
 
 export interface BannerInfo {
@@ -42,6 +46,17 @@ export interface BannerInfo {
  * info here because the wallet hasn't been chosen yet.
  */
 export function renderHero(): string {
+  // NO_DNA agent mode: skip the figlet entirely. Agents have no use for
+  // multi-line ASCII art and the JSON parsers downstream would only have
+  // to filter it out. Emit a single machine-parseable line instead.
+  if (process.env.NO_DNA) {
+    return JSON.stringify({
+      ts: new Date().toISOString(),
+      kind: 'banner',
+      product: 'flash-magic-terminal',
+      version: BANNER_VERSION,
+    }) + '\n';
+  }
   const cols = process.stdout.columns ?? 80;
   // figlet "FLASH" in ANSI Shadow is ~36 chars wide. Below ~50 cols (mobile, tmux
   // splits, narrow CI logs) it shears across line wraps — fall back to a compact
@@ -92,6 +107,17 @@ export function renderHero(): string {
  * panel is the "ready to trade" confirmation.
  */
 export function renderSession(info: BannerInfo): string {
+  if (process.env.NO_DNA) {
+    return JSON.stringify({
+      ts: new Date().toISOString(),
+      kind: 'session',
+      network: info.network,
+      pool: info.pool,
+      programId: info.programId,
+      router: info.erUrl,
+      walletAddress: info.walletAddress,
+    }) + '\n';
+  }
   const lines: string[] = [];
   lines.push('');
   lines.push(c.faint('  ' + '━'.repeat(72)));

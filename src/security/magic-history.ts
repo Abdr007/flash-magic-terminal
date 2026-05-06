@@ -133,13 +133,23 @@ export function recordMagicTrade(entry: MagicTradeEntry): void {
     ensure();
     rotateIfLarge();
     let line = JSON.stringify(truncateForJournal(entry)) + '\n';
-    // Final defense: if the JSON still exceeds MAX_LINE_BYTES (e.g. very
-    // long market name or many fields), truncate the whole line and drop a
-    // marker so a reader can see it was cut. We keep enough for the JSON
-    // closing brace and newline so downstream parsers can still split lines.
+    // Final defense: if the JSON still exceeds MAX_LINE_BYTES even after
+    // per-field truncation, fall back to a minimal but ALWAYS-VALID-JSON
+    // stub that preserves the most important forensic fields. Slicing the
+    // JSON mid-string would produce an unparseable line and break every
+    // downstream reader. The `truncated: true` marker tells operators why
+    // the entry is incomplete.
     if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
-      const head = line.slice(0, MAX_LINE_BYTES - 16);
-      line = head + '"...":"trim"}\n';
+      line = JSON.stringify({
+        ts: entry.ts,
+        type: entry.type,
+        market: typeof entry.market === 'string' ? entry.market.slice(0, 32) : undefined,
+        side: entry.side,
+        network: entry.network,
+        walletAddress: entry.walletAddress,
+        txSignature: typeof entry.txSignature === 'string' ? entry.txSignature.slice(0, 88) : entry.txSignature,
+        truncated: true,
+      }) + '\n';
     }
     // appendFileSync uses O_APPEND; POSIX guarantees atomicity up to
     // PIPE_BUF (4096 bytes) on regular files for concurrent appenders.

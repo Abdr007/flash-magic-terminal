@@ -19,6 +19,7 @@ import { homedir } from 'os';
 import { join, dirname } from 'path';
 import type { PoolConfig as MagicPoolConfig } from '@flash_trade/magic-trade-client';
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1_000;
 const COMPACTION_INTERVAL_MS = 60 * 60 * 1_000;
@@ -86,7 +87,7 @@ export class VolumeIndexer {
       this.compactionTimer = setInterval(() => this.compact(), COMPACTION_INTERVAL_MS);
       this.compactionTimer.unref?.();
     } catch (err) {
-      getLogger().warn('volume-indexer', `subscribe failed: ${(err as Error).message}`);
+      getLogger().warn('volume-indexer', `subscribe failed: ${getErrorMessage(err)}`);
     } finally {
       this.starting = false;
     }
@@ -178,10 +179,10 @@ export class VolumeIndexer {
       if (this.appendFailures === VolumeIndexer.MAX_APPEND_FAILURES) {
         getLogger().warn(
           'volume-indexer',
-          `disabling jsonl persistence after ${VolumeIndexer.MAX_APPEND_FAILURES} consecutive write failures: ${(err as Error).message}`,
+          `disabling jsonl persistence after ${VolumeIndexer.MAX_APPEND_FAILURES} consecutive write failures: ${getErrorMessage(err)}`,
         );
       } else {
-        getLogger().debug('volume-indexer', `append failed: ${(err as Error).message}`);
+        getLogger().debug('volume-indexer', `append failed: ${getErrorMessage(err)}`);
       }
     }
   }
@@ -200,7 +201,7 @@ export class VolumeIndexer {
       }
       this.events.sort((a, b) => a.ts - b.ts);
     } catch (err) {
-      getLogger().debug('volume-indexer', `load failed: ${(err as Error).message}`);
+      getLogger().debug('volume-indexer', `load failed: ${getErrorMessage(err)}`);
     }
   }
 
@@ -212,7 +213,7 @@ export class VolumeIndexer {
       const lines = this.events.map((e) => JSON.stringify(e)).join('\n');
       writeFileSync(this.logFilePath, lines + (lines ? '\n' : ''), { mode: 0o600 });
     } catch (err) {
-      getLogger().debug('volume-indexer', `compact failed: ${(err as Error).message}`);
+      getLogger().debug('volume-indexer', `compact failed: ${getErrorMessage(err)}`);
     }
   }
 

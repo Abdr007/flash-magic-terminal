@@ -20,6 +20,7 @@
 
 import type { MagicTradeClient } from '../client/magic-client.js';
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 const log = getLogger();
 
@@ -125,7 +126,7 @@ export class MagicAlertMonitor {
     try {
       await this.tick();
     } catch (err) {
-      log.warn('magic-alerts', `tick failed: ${(err as Error).message}`);
+      log.warn('magic-alerts', `tick failed: ${getErrorMessage(err)}`);
     } finally {
       this.ticking = false;
     }
@@ -151,7 +152,7 @@ export class MagicAlertMonitor {
     try {
       positions = await this.client.getPositions();
     } catch (err) {
-      log.warn('magic-alerts', `getPositions failed: ${(err as Error).message}`);
+      log.warn('magic-alerts', `getPositions failed: ${getErrorMessage(err)}`);
       return;
     }
     const seenKeys = new Set<string>();
@@ -230,7 +231,7 @@ export class MagicAlertMonitor {
       } catch (err) {
         // Strip the bot token from the error message — fetch errors often
         // include the failing URL, and the token is in the URL path.
-        const safe = redactBotToken((err as Error).message, this.telegram.botToken);
+        const safe = redactBotToken(getErrorMessage(err), this.telegram.botToken);
         log.warn('magic-alerts', `telegram send failed: ${safe}`);
       }
     }
@@ -244,7 +245,7 @@ export class MagicAlertMonitor {
         });
       } catch (err) {
         // Discord webhook URLs include a secret token; redact the whole URL.
-        const safe = (err as Error).message.replace(this.discord.webhookUrl, '<discord-webhook>');
+        const safe = getErrorMessage(err).replace(this.discord.webhookUrl, '<discord-webhook>');
         log.warn('magic-alerts', `discord send failed: ${safe}`);
       }
     }

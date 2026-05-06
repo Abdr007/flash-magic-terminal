@@ -14,6 +14,7 @@
 
 import { Connection } from '@solana/web3.js';
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 export interface RpcEndpoint {
   url: string;
@@ -176,7 +177,7 @@ export class RpcManager {
     if (this.healthTimer || this.endpoints.length < 2) return;
     const tick = () => {
       this.runHealthProbe().catch((err) => {
-        getLogger().debug('rpc-health', `probe failed: ${(err as Error).message}`);
+        getLogger().debug('rpc-health', `probe failed: ${getErrorMessage(err)}`);
       });
     };
     // Wait one interval before the first tick so we don't compete with startup.

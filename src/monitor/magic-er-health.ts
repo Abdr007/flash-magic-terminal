@@ -12,6 +12,7 @@
  */
 
 import { Connection } from '@solana/web3.js';
+import { getErrorMessage } from '../utils/retry.js';
 
 export interface ErHealthSnapshot {
   endpoint: string;
@@ -95,7 +96,7 @@ export class ErHealthMonitor {
         healthy: false,
         lastCheckAt: Date.now(),
         lastRttMs: Date.now() - start,
-        lastErr: (err as Error).message,
+        lastErr: getErrorMessage(err),
         consecutiveFailures: this.state.consecutiveFailures + 1,
       };
     }

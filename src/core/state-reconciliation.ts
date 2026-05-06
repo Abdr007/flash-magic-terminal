@@ -24,6 +24,7 @@
  */
 
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 import type { MagicTradeClient } from '../client/magic-client.js';
 
 const RECONCILE_INTERVAL_MS = 60_000;
@@ -135,11 +136,12 @@ class StateReconciler {
     const logger = getLogger();
     try {
       const [positions, basket, balances] = await Promise.all([
-        safeCall(() => client.getPositions(), [] as Awaited<ReturnType<typeof client.getPositions>>),
-        safeCall(() => client.fetchBasket(), null as unknown),
+        safeCall(() => client.getPositions(), [] as Awaited<ReturnType<typeof client.getPositions>>, 'getPositions'),
+        safeCall(() => client.fetchBasket(), null as unknown, 'fetchBasket'),
         safeCall(
           () => client.getAvailableBalances(),
           new Map() as Awaited<ReturnType<typeof client.getAvailableBalances>>,
+          'getAvailableBalances',
         ),
       ]);
       // Discard results from a prior generation — wallet switched mid-fetch.
@@ -189,14 +191,26 @@ class StateReconciler {
       }
       return snap;
     } catch (err) {
-      logger.debug('reconcile', `failed: ${(err as Error).message}`);
+      logger.debug('reconcile', `failed: ${getErrorMessage(err)}`);
       return null;
     }
   }
 }
 
-async function safeCall<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
-  try { return await fn(); } catch { return fallback; }
+/**
+ * Run an async fn and return a fallback on failure. NEVER silent — every
+ * failure logs at debug level so the user can tail the log to diagnose
+ * "why is reconciliation showing zero positions". Swallowing the error
+ * outright (the previous behavior) made an RPC outage indistinguishable
+ * from "user has no positions" — a genuinely confusing UX failure.
+ */
+async function safeCall<T>(fn: () => Promise<T>, fallback: T, label = 'safeCall'): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    getLogger().debug('reconcile', `${label} failed: ${getErrorMessage(err)}`);
+    return fallback;
+  }
 }
 
 let _instance: StateReconciler | null = null;

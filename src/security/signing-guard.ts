@@ -13,6 +13,7 @@
 import { appendFileSync, mkdirSync, existsSync, writeFileSync, statSync, renameSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
+import { getErrorMessage } from '../utils/retry.js';
 
 export interface SigningGuardConfig {
   /** Maximum collateral per single trade (USD). 0 = unlimited. */
@@ -247,7 +248,7 @@ export class SigningGuard {
         if (!this.auditWriteFailed) {
           this.auditWriteFailed = true;
           process.stderr.write(
-            `signing-audit log write failed (${(err as Error).message}). ` +
+            `signing-audit log write failed (${getErrorMessage(err)}). ` +
             `subsequent audit failures will be silent. check ${this.config.auditLogPath}\n`,
           );
         }
