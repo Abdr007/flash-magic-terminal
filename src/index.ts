@@ -15,7 +15,7 @@
 // the heavy ones dynamic instead so `magic --version` exits in ~80 ms
 // (Node startup) rather than ~180 ms (full SDK + web3.js + decimal +
 // figlet + ER router config).
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.stdout.write(`${VERSION}\n`);
   process.exit(0);
@@ -160,6 +160,27 @@ async function main(): Promise<void> {
   const defaultLevel = process.env.NO_DNA ? LogLevel.Debug : LogLevel.Info;
   initLogger({ level: defaultLevel });
   const logger = getLogger();
+
+  // First-run auto-wizard: bare `magic` on a system with no `~/.magic/.env`
+  // gets walked through setup BEFORE we try to launch the REPL. Without
+  // this, a fresh-install user lands in the REPL with no RPC / wallet,
+  // hits a cryptic error on their first command, and bounces. Mirrors
+  // the `vercel` / `gh auth login` "guide-on-first-run" pattern.
+  // NO_DNA agents get the bare template path inside `magicInit` — they
+  // don't go through this auto-wizard.
+  {
+    const { userEnvFilePath } = await import('./config/index.js');
+    const { existsSync } = await import('fs');
+    if (!existsSync(userEnvFilePath()) && !process.env.NO_DNA && process.stdin.isTTY) {
+      const { runInitWizard } = await import('./cli/init-wizard.js');
+      try {
+        await runInitWizard();
+      } catch (err) {
+        process.stdout.write(`${chalk.red('init failed: ')}${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      }
+    }
+  }
 
   let config;
   try {

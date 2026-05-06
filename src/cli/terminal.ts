@@ -1169,8 +1169,12 @@ export class MagicTerminal {
     // Survives process restarts (~/.magic/disabled flag file).
     // `init` — first-run / npm-installed-user onboarding. Creates ~/.magic/
     // with .env and config.json from a template, prints next-step hints.
-    if (lower === 'init') {
-      await this.handleInit();
+    // `init` accepts optional flags: --quick / -q (zero prompts) and
+    // --devnet (default network = devnet). Anything else after `init`
+    // is forwarded for the wizard to ignore.
+    if (lower === 'init' || lower.startsWith('init ')) {
+      const tokens = line.split(/\s+/).slice(1);
+      await this.handleInit(tokens);
       return;
     }
     // `env` — show where the env file lives, what's currently set (masked),
@@ -1782,23 +1786,25 @@ export class MagicTerminal {
    * Idempotent — never overwrites an existing .env. Always shows the path
    * after running so the user can `cat ~/.magic/.env` or open the editor.
    */
-  private async handleInit(): Promise<void> {
+  private async handleInit(tokens: string[] = []): Promise<void> {
     const { userEnvFilePath, userConfigPath, envExampleContent } = await import('../config/index.js');
     const envPath = userEnvFilePath();
     const cfgPath = userConfigPath();
     const dir = dirname(envPath);
     const { existsSync, mkdirSync, writeFileSync } = await import('fs');
 
-    let action: 'created' | 'exists';
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (existsSync(envPath)) {
-      action = 'exists';
-    } else {
-      writeFileSync(envPath, envExampleContent(), { mode: 0o600 });
-      action = 'created';
-    }
-
+    // Agent mode: no prompts ever — write the canonical template + return
+    // a single JSON line. This is the only path that NO_DNA agents will
+    // ever take, so it has to stay deterministic and non-interactive.
     if (process.env.NO_DNA) {
+      let action: 'created' | 'exists';
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (existsSync(envPath)) {
+        action = 'exists';
+      } else {
+        writeFileSync(envPath, envExampleContent(), { mode: 0o600 });
+        action = 'created';
+      }
       this.lastFailed = false;
       process.stdout.write(JSON.stringify({
         ts: new Date().toISOString(),
@@ -1815,33 +1821,26 @@ export class MagicTerminal {
       return;
     }
 
-    // We're inside the REPL when this method runs (we're a member of
-    // MagicTerminal), so the `Next steps` should describe REPL verbs the
-    // user can type RIGHT NOW — not "run magic" which they're already in.
-    // The one-shot path never reaches here (runOnce → handle → init prints
-    // its own block); but to be safe we still distinguish via this.processing
-    // / readline activity, falling back to the in-REPL form.
-    const lines: string[] = [];
-    lines.push('');
-    lines.push(`  ${c.teal.bold('Flash Magic Terminal')}  ${c.muted('— first-run setup')}`);
-    lines.push(c.faint('  ' + '─'.repeat(60)));
-    lines.push(`  ${c.muted('Env file   ')} ${envPath}  ${action === 'created' ? c.long('(created)') : c.muted('(already exists)')}`);
-    lines.push(`  ${c.muted('Config     ')} ${cfgPath}  ${c.muted('(written by `rpc set/add/remove`)')}`);
-    lines.push(`  ${c.muted('Wallets    ')} ${join(homedir(), '.flash', 'wallets')}/  ${c.muted('(imported by interactive flow)')}`);
-    lines.push('');
-    lines.push(`  ${c.cyan.bold('Next steps  ')}${c.muted('— type these right here in the REPL')}`);
-    lines.push(`    1. ${c.muted('Edit your env file:')}  ${c.cyan(envPath)}`);
-    lines.push(`       ${c.muted('— set')} ${c.teal('MAGIC_L1_RPC_URL')} ${c.muted('to a premium RPC (Helius / QuickNode / Triton)')}`);
-    lines.push(`       ${c.muted('— set')} ${c.teal('MAX_COLLATERAL_PER_TRADE')}${c.muted(', ')}${c.teal('MAX_LEVERAGE')}${c.muted(' if running an agent')}`);
-    lines.push(`    2. ${c.muted('Or update RPC inline:')}  ${c.teal.bold('rpc set <https://...>')}  ${c.muted('(persists to config.json)')}`);
-    lines.push(`    3. ${c.muted('Initialise on-chain accounts:')}  ${c.teal.bold('setup')}  ${c.muted('(idempotent)')}`);
-    lines.push(`    4. ${c.muted('Fund the basket:')}  ${c.teal.bold('deposit USDC 50')}`);
-    lines.push(`    5. ${c.muted('Sanity-check:')}  ${c.teal.bold('doctor')}  ${c.muted('— full health probe')}`);
-    lines.push('');
-    lines.push(`  ${c.muted('Agent / scripted use (outside this REPL):')}`);
-    lines.push(`    ${c.cyan('NO_DNA=1 magic markets')}  ${c.muted('— JSON output, no prompts')}  ${c.faint('https://no-dna.org')}`);
-    lines.push('');
-    process.stdout.write(lines.join('\n'));
+    // Human mode: run the interactive wizard. Auto-detects the Solana
+    // CLI wallet, asks ONE question (RPC URL), validates, writes a
+    // ready-to-use .env. End state = user can type `magic` and trade.
+    //
+    // `--quick` skips the one prompt and uses the public RPC; intended
+    // for scripted onboarding (see scripts/smoke-local.sh) and any
+    // power-user who wants the file written without ceremony. `--devnet`
+    // selects the devnet pool. Both can be passed in either context —
+    // inside the REPL via `init --quick` or one-shot via `magic init -q`.
+    const argv = [...tokens, ...process.argv.slice(2)];
+    const quick = argv.includes('--quick') || argv.includes('-q');
+    const networkFlag = argv.includes('--devnet') ? 'devnet' as const : 'mainnet-beta' as const;
+
+    const { runInitWizard } = await import('./init-wizard.js');
+    const result = await runInitWizard({ quick, network: networkFlag });
+    if (result.cancelled) {
+      this.lastFailed = false;
+      process.stdout.write(c.muted('  init cancelled — no changes written\n'));
+    }
+    void cfgPath; // referenced only by NO_DNA branch; kept for future re-use.
   }
 
   /**
