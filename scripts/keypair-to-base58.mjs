@@ -69,4 +69,7 @@ try {
   process.exit(1);
 }
 
-process.stdout.write(bs58.encode(bytes) + '\n');
+// No trailing newline: when piped to `pbcopy` and pasted into a GitHub
+// secret field, a trailing `\n` is preserved and breaks bs58.decode at
+// runtime with "Non-base58 character". Output is a single token.
+process.stdout.write(bs58.encode(bytes));

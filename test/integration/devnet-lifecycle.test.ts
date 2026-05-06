@@ -28,9 +28,14 @@ import { Keypair } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { createMagicSession, TradeSide, type MagicSession } from '../../src/sdk.js';
 
-const KEYPAIR_B58 = process.env.MAGIC_TEST_KEYPAIR_BASE58;
-const DEVNET_RPC = process.env.MAGIC_TEST_DEVNET_RPC;
-const DEVNET_ER = process.env.MAGIC_TEST_DEVNET_ER ?? 'https://flashtrade.magicblock.app/';
+// `.trim()` everywhere — secrets pasted into GitHub's UI commonly carry
+// a trailing newline (from `pbcopy` or shell capture) which makes the
+// raw string fail bs58.decode with "Non-base58 character". Trimming on
+// read lets us tolerate that without forcing the user to re-save the
+// secret without whitespace.
+const KEYPAIR_B58 = process.env.MAGIC_TEST_KEYPAIR_BASE58?.trim();
+const DEVNET_RPC = process.env.MAGIC_TEST_DEVNET_RPC?.trim();
+const DEVNET_ER = (process.env.MAGIC_TEST_DEVNET_ER?.trim()) || 'https://flashtrade.magicblock.app/';
 const RUN_WRITES = process.env.MAGIC_TEST_RUN_WRITES === '1';
 
 // `describe.skipIf` evaluates at collection time so missing env in CI quietly
