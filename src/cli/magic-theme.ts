@@ -104,7 +104,19 @@ export function sideLabel(side: string): string {
 
 export function marketHeader(symbol: string, side: string, leverage?: number): string {
   const parts = [c.primary.bold(symbol.toUpperCase()), sideLabel(side)];
-  if (leverage) parts.push(c.muted(`${leverage}x`));
+  if (leverage !== undefined && Number.isFinite(leverage) && leverage > 0) {
+    // Format leverage cleanly:
+    //   integer → `2x`     (no decimals when it's a whole number)
+    //   else    → `2.5x`   (1 decimal max)
+    // Float drift from `sizeUsd / collateralUsd` (e.g. `2.000001000876…`)
+    // collapses to `2x`. Above 100x we drop the decimal entirely; users
+    // setting >100x leverage care about the integer.
+    const rounded = Math.round(leverage * 10) / 10;
+    const lev = Number.isInteger(rounded) || leverage >= 100
+      ? Math.round(leverage).toString()
+      : rounded.toFixed(1);
+    parts.push(c.muted(`${lev}x`));
+  }
   return parts.join(' ' + DOT + ' ');
 }
 

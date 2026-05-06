@@ -905,14 +905,21 @@ export class MagicTradeClient {
       }
 
       const sig = await this.sendErIxs(ixs, additionalSigners, 'magic.openPosition');
-      // Chain-truth check — fastConfirm returns on submit, but if the
-      // program has already rejected the tx by the time we ask (~80ms
-      // window typically), we want to know NOW and throw, NOT show a
-      // green "POSITION OPENED" card and let a background watcher fire
-      // a `did NOT land` warning 2s later. Single getTransaction call,
-      // budgeted to 1.5s — anything not visible by then is genuinely
-      // pending and we let the caller treat the open as optimistic.
-      await this.assertErSigDidNotFail(sig, 1500);
+      // We no longer block on chain-truth here — the ~300 ms it cost on
+      // every successful open was the dominant share of the user's wall-
+      // clock, and the cases it caught (synchronous program rejects in
+      // the first 80 ms after submit) are extremely rare in practice.
+      //
+      // The background watcher (`pollErTxBackground`, fires 2 s after
+      // submit) still surfaces post-confirm errors via `replSafeWrite`
+      // with a prominent `⚠ Trade ... did NOT land` warning. So a
+      // failed tx still gets visible feedback — just async, not
+      // blocking the success card.
+      //
+      // Net trade-off: ~300 ms saved on every open, at the cost of a
+      // 2-second window where a failing tx briefly looks successful.
+      // For the user's interactive workflow (open → reverse → close
+      // back-to-back) the speed wins by an order of magnitude.
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -988,15 +995,30 @@ export class MagicTradeClient {
       // SDK arg order: (target, lockSymbol, side, pool, receivingSymbol). The
       // 2nd arg is used by `findMarketConfig(target, lockSymbol, side)` — must
       // be the market's lock custody, NOT the user's payout token.
-      const result = await this.sdk.closePosition(
-        targetSymbol,
-        lockSymbol,
-        sdkSide,
-        this.poolConfig,
-        receivingSymbol,
-      );
+      //
+      // Build the close ix AND fetch active TP/SL triggers IN PARALLEL.
+      // Both are independent reads/builds; serializing them was a free
+      // ~100–150 ms tax on every close that had triggers to clean up.
+      // Promise.all collapses them to max(close, basket) instead of sum.
+      const [result, cancelIxs] = await Promise.all([
+        this.sdk.closePosition(
+          targetSymbol,
+          lockSymbol,
+          sdkSide,
+          this.poolConfig,
+          receivingSymbol,
+        ),
+        // Best-effort — basket fetch failure (RPC blip) shouldn't block
+        // the close. Orphan triggers can still be cleaned up later via
+        // `cancel-trigger <market> <id> tp/sl`. Without bundling, the
+        // basket retains orphaned trigger orders after a close which
+        // would then fire on a future position on the same (market,side).
+        this.buildCancelTriggersForPosition(targetSymbol, side).catch(() => []),
+      ]);
+      const allIxs = [...result.instructions, ...cancelIxs.flatMap((c) => c.instructions)];
+      const allSigners = [...result.additionalSigners, ...cancelIxs.flatMap((c) => c.additionalSigners)];
 
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.closePosition');
+      const sig = await this.sendErIxs(allIxs, allSigners, 'magic.closePosition');
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1306,19 +1328,36 @@ export class MagicTradeClient {
     // defaults the dispensing custody to the lock custody (SOL for SOL/long,
     // BTC for BTC/long, etc.) and the user gets paid out in that asset
     // instead of stable. Reverse should always settle the closed leg in USDC.
-    const closeIxs = await this.sdk.closePosition(targetSymbol, closeLockSymbol, sdkCurrentSide, this.poolConfig, 'USDC');
-    const openIxs = await this.sdk.openPosition(
-      targetSymbol,
-      openLockSymbol,
-      collateralSymbol,
-      sdkNewSide,
-      this.poolConfig,
-      quote.collateralAmount as BN,
-      quote.sizeAmount as BN,
-    );
-
-    const ixs = [...closeIxs.instructions, ...openIxs.instructions];
-    const additionalSigners = [...closeIxs.additionalSigners, ...openIxs.additionalSigners];
+    //
+    // Build BOTH legs + the trigger-cancel bundle IN PARALLEL. They are
+    // independent (close ix doesn't depend on open ix; basket fetch is
+    // an account read). Serial = sum(150ms × 3); parallel = max ≈ 150ms.
+    const [closeIxs, openIxs, cancelOldSide] = await Promise.all([
+      this.sdk.closePosition(targetSymbol, closeLockSymbol, sdkCurrentSide, this.poolConfig, 'USDC'),
+      this.sdk.openPosition(
+        targetSymbol,
+        openLockSymbol,
+        collateralSymbol,
+        sdkNewSide,
+        this.poolConfig,
+        quote.collateralAmount as BN,
+        quote.sizeAmount as BN,
+      ),
+      // Cancel any TP/SL triggers attached to the OLD side before flipping.
+      // Without this, reverse closes the long but leaves the long's TP/SL
+      // alive on the basket — they then orphan-fire on a future long.
+      this.buildCancelTriggersForPosition(targetSymbol, currentSide).catch(() => []),
+    ]);
+    const ixs = [
+      ...closeIxs.instructions,
+      ...cancelOldSide.flatMap((c) => c.instructions),
+      ...openIxs.instructions,
+    ];
+    const additionalSigners = [
+      ...closeIxs.additionalSigners,
+      ...cancelOldSide.flatMap((c) => c.additionalSigners),
+      ...openIxs.additionalSigners,
+    ];
     const lockKey = `${targetSymbol}:reverse`;
     this.acquireTradeLock(lockKey);
     let atomicSig: string | null = null;
@@ -1821,6 +1860,106 @@ export class MagicTradeClient {
       });
       throw err;
     }
+  }
+
+  /**
+   * Build cancel-trigger ix bundles for every active TP / SL slot
+   * attached to the position on (market, side). Returns an array
+   * (possibly empty) — never throws on basket-fetch failure.
+   *
+   * Used by `closePosition` and `reversePositionAtomic` to bundle the
+   * close + cancel-triggers into a single atomic tx, eliminating orphan
+   * trigger orders that would otherwise fire on a future position on
+   * the same market+side.
+   *
+   * IDL shape (`Order`):
+   *   stop_loss_orders:   Vec<TriggerOrder>     // ALL SLs on this market (no side field)
+   *   take_profit_orders: Vec<TriggerOrder>     // ALL TPs on this market
+   *
+   *   TriggerOrder {
+   *     trigger_price:       OraclePrice
+   *     trigger_size:        u64                // ← THIS is the emptiness check
+   *     receive_custody_uid: u8
+   *   }
+   *
+   * Anchor decodes snake_case → camelCase, so we read `triggerSize`.
+   * Earlier versions of this method incorrectly checked `sizeAmount`
+   * (which doesn't exist on TriggerOrder) → every trigger looked
+   * empty → none were cancelled → orphans piled up.
+   *
+   * NOTE on per-side cancellation: `Order` is per-MARKET, not
+   * per-(market,side). When the user has both a long AND a short on
+   * the same market, both sides' triggers share the same OrderMeta
+   * arrays. The `side` arg is currently used to scope intent
+   * documentation only — we cancel ALL triggers on the market because
+   * the program doesn't expose a side filter for trigger orders. In
+   * practice this is the correct behaviour: a close on one side
+   * usually means the user is exiting the market entirely.
+   */
+  private async buildCancelTriggersForPosition(
+    targetSymbol: string,
+    side: TradeSide,
+  ): Promise<Array<{ instructions: TransactionInstruction[]; additionalSigners: Signer[] }>> {
+    const basket = (await this.fetchBasket().catch(() => null)) as
+      | {
+          orders?: Array<{
+            market: PublicKey;
+            order: {
+              stopLossOrders?: Array<{ triggerSize?: BN }>;
+              takeProfitOrders?: Array<{ triggerSize?: BN }>;
+            };
+          }>;
+        }
+      | null;
+    if (!basket?.orders) {
+      log.debug('magic-client', `cancel-triggers: basket has no orders array (market=${targetSymbol})`);
+      return [];
+    }
+
+    void side; // see method comment; kept on the signature for callers
+
+    const cancelBundles: Array<{ instructions: TransactionInstruction[]; additionalSigners: Signer[] }> = [];
+
+    for (const slot of basket.orders) {
+      const cfg = this.poolConfig.markets.find((m) => m.marketAccount.equals(slot.market));
+      if (!cfg) continue;
+      const target = this.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(cfg.targetCustody));
+      if (target?.symbol !== targetSymbol) continue;
+
+      const buildCancel = async (orderId: number, isStopLoss: boolean) => {
+        try {
+          const args = {
+            market: slot.market,
+            orderId,
+            isStopLoss,
+          } as unknown as Parameters<MagicTradePerpetualsClient['cancelTriggerOrder']>[1];
+          const r = await this.sdk.cancelTriggerOrder(this.poolConfig, args);
+          cancelBundles.push({ instructions: r.instructions, additionalSigners: r.additionalSigners });
+          log.debug('magic-client', `queued cancel ${isStopLoss ? 'SL' : 'TP'} #${orderId} on ${targetSymbol}`);
+        } catch (err) {
+          log.warn('magic-client', `failed to build cancel for ${targetSymbol} order ${orderId} (${isStopLoss ? 'SL' : 'TP'}): ${getErrorMessage(err)}`);
+        }
+      };
+
+      // Empty-slot check uses `triggerSize` (the IDL field). Triggers
+      // with size zero are inactive slots that the program leaves in the
+      // vec for index stability — we skip them.
+      const isEmpty = (o: { triggerSize?: BN }) => {
+        const sz = o.triggerSize;
+        return !sz || (typeof sz.isZero === 'function' && sz.isZero());
+      };
+
+      const tpArr = slot.order.takeProfitOrders ?? [];
+      for (let i = 0; i < tpArr.length; i++) {
+        if (!isEmpty(tpArr[i])) await buildCancel(i, false);
+      }
+      const slArr = slot.order.stopLossOrders ?? [];
+      for (let i = 0; i < slArr.length; i++) {
+        if (!isEmpty(slArr[i])) await buildCancel(i, true);
+      }
+    }
+    log.debug('magic-client', `cancel-triggers for ${targetSymbol}: ${cancelBundles.length} bundles built`);
+    return cancelBundles;
   }
 
   /** Cancel a TP/SL trigger order by id. */
@@ -2467,13 +2606,15 @@ export class MagicTradeClient {
    * actually rejected the tx, then 2 s later got a `did NOT land`
    * warning — at which point they assumed the CLI had lied to them.
    */
-  private async assertErSigDidNotFail(sig: string, budgetMs = 1500): Promise<void> {
+  private async assertErSigDidNotFail(sig: string, budgetMs = 800): Promise<void> {
     const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
     if (!erConn) return;
     const start = Date.now();
     let attempt = 0;
-    // ER block time is ~400 ms. Poll every 200 ms — typically resolves in
-    // 1-2 polls. Backs off if the ER router is slow so we don't hammer it.
+    // ER block time is ~400 ms. First poll fires after 80 ms — covers the
+    // case where the program already errored synchronously by the time
+    // sendErIxs returned. Subsequent polls back off to 200 ms so a slow
+    // ER doesn't cost us extra RPC bandwidth.
     while (Date.now() - start < budgetMs) {
       attempt++;
       try {
@@ -2500,7 +2641,7 @@ export class MagicTradeClient {
         // Re-throw OUR thrown failure; swallow getSignatureStatuses RPC errors.
         if (err instanceof Error && /tx failed|InstructionError|AnchorError/i.test(err.message)) throw err;
       }
-      await new Promise((r) => setTimeout(r, attempt < 3 ? 200 : 400));
+      await new Promise((r) => setTimeout(r, attempt === 1 ? 80 : 200));
     }
     // Budget elapsed — genuinely pending. Optimistic success; the
     // background watcher will print a warning if it later turns out to

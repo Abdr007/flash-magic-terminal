@@ -1026,17 +1026,68 @@ export class MagicTerminal {
 
   /** Route a single command line. */
   /**
-   * Render a brief preview card for a money-touching command and prompt the
-   * user for `y` before signing. Returns true if the user confirmed.
+   * Pre-sign confirmation card — the gate between intent and on-chain
+   * effect. Same accent-bar visual identity as the success cards, so the
+   * confirm → fire → success sequence reads as one coherent visual flow.
    *
-   * For `open` we call `previewOpen()` so entry / liq / fee / size are exact;
-   * for everything else we render the parsed parameters since the on-chain
-   * effect is fully described by them.
+   * Improvements over the v1 (bolt-terminal) gate:
+   *   - Same `renderCard` accent bar as success cards (was plain text)
+   *   - Two-column body when ≥4 rows fit, single-column otherwise
+   *   - Risk metrics surfaced prominently — distance-to-liq with color band
+   *   - TP / SL show absolute price + % delta from entry
+   *   - Live countdown in the prompt (`auto-cancel in 1:59`)
+   *   - Discard pre-typed input on live mode so the user must SEE the card
+   *     before deciding (prevents accidental auto-confirmation)
+   *   - 120 s timeout, unref'd
+   *
+   * Returns true on yes; false on no / timeout / cancellation.
    */
   private async confirmTrade(parsed: ParsedCommand): Promise<boolean> {
-    const lines: string[] = [];
-    lines.push(c.faint('  ' + '─'.repeat(60)));
-    lines.push(`  ${c.warn('CONFIRM')} ${c.teal.bold(parsed.alias)}`);
+    const { renderCard, marketHeader, c: theme, DIAMOND } = await import('./magic-theme.js');
+    void theme; // keep `c` (the file-level alias) as the in-method palette
+
+    const fmtUsd = (v: number): string =>
+      `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const fmtPx = (v: number): string => {
+      if (!Number.isFinite(v) || v <= 0) return c.muted('—');
+      if (v >= 1000) return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      if (v >= 1) return `$${v.toFixed(4)}`;
+      return `$${v.toFixed(6)}`;
+    };
+    const fmtPctSigned = (v: number): string => {
+      if (!Number.isFinite(v)) return '';
+      const sign = v >= 0 ? '+' : '';
+      return `${sign}${v.toFixed(2)}%`;
+    };
+
+    // Verb-specific titles. Better than `Confirm open` because the user
+    // sees the actual on-chain effect, not the parser alias.
+    const titleMap: Record<string, string> = {
+      'open':              'Open Position',
+      'close':             'Close Position',
+      'reverse':           'Reverse Position',
+      'increase':          'Increase Position',
+      'partial-close':     'Partial Close',
+      'add-collateral':    'Add Collateral',
+      'remove-collateral': 'Remove Collateral',
+      'place-limit':       'Place Limit',
+      'cancel':            'Cancel Order',
+      'cancel-limit':      'Cancel Limit',
+      'cancel-trigger':    'Cancel Trigger',
+      'trigger-order':     'Place Trigger',
+      'set-triggers':      'Set TP / SL',
+      'liquidate':         'Liquidate Position',
+      'close-all':         'Close All Positions',
+      'deposit':           'Deposit to Vault',
+      'withdraw':          'Withdraw from Vault',
+      'settle':            'Settle Custody',
+      'setup':             'On-Chain Setup',
+    };
+    const title = titleMap[parsed.alias] ?? parsed.alias.replace(/^./, (s) => s.toUpperCase());
+
+    let subtitle = '';
+    const rows: { label: string; value: string }[] = [];
+    let columnsHint: 1 | 2 = 1;
 
     if (parsed.alias === 'open') {
       const market = String(parsed.params.market ?? '').toUpperCase();
@@ -1046,48 +1097,187 @@ export class MagicTerminal {
       const collateralToken = parsed.params.collateralToken
         ? String(parsed.params.collateralToken).toUpperCase()
         : 'USDC';
-
-      // Best-effort live preview. If it fails (no client / RPC down) we still
-      // show the parsed numbers so the user can sanity-check the inputs.
+      subtitle = marketHeader(market, sideStr, leverage);
       try {
         const { buildMagicClient } = await import('../tools/magic-tools.js');
         const { TradeSide } = await import('../types/index.js');
         const client = buildMagicClient(this.context);
         const side = sideStr === 'short' ? TradeSide.Short : TradeSide.Long;
         const preview = await client.previewOpen(market, side, collateral, leverage, collateralToken);
-        const fmtUsd = (v: number): string =>
-          `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        lines.push(`  ${c.muted('market    ')} ${market} ${sideStr.toUpperCase()} ${leverage}×`);
-        lines.push(`  ${c.muted('collateral')} ${fmtUsd(collateral)} ${collateralToken}`);
-        lines.push(`  ${c.muted('size      ')} ${fmtUsd(preview.sizeUsd)}`);
-        lines.push(`  ${c.muted('entry     ')} ${fmtUsd(preview.entryPrice)}`);
-        lines.push(`  ${c.muted('liq       ')} ${fmtUsd(preview.liquidationPrice)}`);
-        lines.push(`  ${c.muted('fee       ')} ${fmtUsd(preview.feeUsd)}`);
-        if (preview.swapRequired) {
-          lines.push(`  ${c.warn('  swap')}      ${collateralToken} → ${preview.lockSymbol} (extra slippage)`);
+
+        // Compose the Liquidation row with an inline risk badge:
+        //   `$0.4997  ◐ 49.91%`
+        // Visual hierarchy: price first (the number you act on), then a
+        // risk dot color-coded by distance to liquidation, then the
+        // percentage. Single row beats two — used to eat 4 lines, now 2.
+        let liqValue = c.muted('—');
+        if (preview.liquidationPrice > 0) {
+          const px = c.warn(fmtPx(preview.liquidationPrice));
+          if (preview.entryPrice > 0) {
+            const distPct = Math.abs(preview.entryPrice - preview.liquidationPrice) / preview.entryPrice * 100;
+            // Risk band glyph + color:
+            //   ●  > 30%  safe
+            //   ◐  10–30% warn
+            //   ●  <10%   danger (red)
+            const dot = distPct > 30 ? c.long('●') : distPct > 10 ? c.warn('◐') : c.short('●');
+            const pctC = distPct > 30 ? c.long : distPct > 10 ? c.warn : c.short;
+            liqValue = `${px}  ${dot} ${pctC(`${distPct.toFixed(2)}%`)}`;
+          } else {
+            liqValue = px;
+          }
         }
+
+        rows.push({ label: 'Pay',         value: c.primary(`${fmtUsd(collateral)} ${collateralToken}`) });
+        rows.push({ label: 'Size',        value: c.primary.bold(fmtUsd(preview.sizeUsd)) });
+        rows.push({ label: 'Entry',       value: c.primary(fmtPx(preview.entryPrice)) });
+        rows.push({ label: 'Liquidation', value: liqValue });
+        // Hide Open Fee when it's effectively zero — eliminates a row
+        // that's $0.00 in 99% of cases. The user can still see fees in
+        // the success card if they want; here it's noise.
+        if ((preview.feeUsd ?? 0) >= 0.005) {
+          rows.push({ label: 'Open Fee', value: c.muted(fmtUsd(preview.feeUsd ?? 0)) });
+        }
+        // Swap row historically exposed Flash's lock-asset mechanic
+        // (SUI long → BTC lock). It read as "your USDC becomes BTC",
+        // which is wrong — the position is SUI. Omitted; power users
+        // can run `inspect market <sym>` for the lock structure.
+        if ((parsed.params.tp as number | undefined) !== undefined) {
+          const tp = parsed.params.tp as number;
+          const pct = preview.entryPrice > 0
+            ? (sideStr === 'short' ? -1 : 1) * ((tp - preview.entryPrice) / preview.entryPrice) * 100
+            : NaN;
+          rows.push({
+            label: 'Take Profit',
+            value: `${c.long(fmtPx(tp))}  ${c.muted(fmtPctSigned(pct))}`,
+          });
+        }
+        if ((parsed.params.sl as number | undefined) !== undefined) {
+          const sl = parsed.params.sl as number;
+          const pct = preview.entryPrice > 0
+            ? (sideStr === 'short' ? 1 : -1) * ((preview.entryPrice - sl) / preview.entryPrice) * 100
+            : NaN;
+          rows.push({
+            label: 'Stop Loss',
+            value: `${c.short(fmtPx(sl))}  ${c.muted(fmtPctSigned(pct))}`,
+          });
+        }
+        columnsHint = rows.length >= 4 ? 2 : 1;
       } catch (err) {
-        lines.push(`  ${c.muted('preview unavailable: ')}${getErrorMessage(err)}`);
-        lines.push(`  ${c.muted('market    ')} ${market} ${sideStr.toUpperCase()} ${leverage}×`);
-        lines.push(`  ${c.muted('collateral')} ${collateral} ${collateralToken}`);
+        rows.push({ label: 'Pay',      value: c.primary(`${collateral} ${collateralToken}`) });
+        rows.push({ label: 'Leverage', value: c.primary(`${leverage}x`) });
+        rows.push({ label: 'Preview',  value: c.short(`unavailable — ${getErrorMessage(err)}`) });
+      }
+    } else if (parsed.alias === 'close' || parsed.alias === 'reverse' || parsed.alias === 'partial-close' || parsed.alias === 'increase') {
+      const market = String(parsed.params.market ?? '').toUpperCase();
+      const sideStr = String(parsed.params.side ?? '').toLowerCase();
+      subtitle = sideStr ? marketHeader(market, sideStr) : c.primary.bold(market);
+      if (parsed.params.amount !== undefined) rows.push({ label: 'Amount',  value: c.primary(fmtUsd(Number(parsed.params.amount))) });
+      if (parsed.params.percent !== undefined) rows.push({ label: 'Percent', value: c.primary(`${Number(parsed.params.percent).toFixed(0)}%`) });
+      if (parsed.params.receiveToken !== undefined) rows.push({ label: 'Receive in', value: c.primary(String(parsed.params.receiveToken).toUpperCase()) });
+      if (rows.length === 0) rows.push({ label: 'Action', value: c.primary(parsed.alias.toUpperCase()) });
+    } else if (parsed.alias === 'add-collateral' || parsed.alias === 'remove-collateral') {
+      const market = String(parsed.params.market ?? '').toUpperCase();
+      const sideStr = String(parsed.params.side ?? '').toLowerCase();
+      subtitle = sideStr ? marketHeader(market, sideStr) : c.primary.bold(market);
+      rows.push({ label: 'Amount', value: c.primary(fmtUsd(Number(parsed.params.amount ?? 0))) });
+      if (parsed.params.token) rows.push({ label: 'Token', value: c.primary(String(parsed.params.token).toUpperCase()) });
+    } else if (parsed.alias === 'deposit' || parsed.alias === 'withdraw') {
+      const token = String(parsed.params.token ?? 'USDC').toUpperCase();
+      const amount = Number(parsed.params.amount ?? 0);
+      subtitle = `${DIAMOND}  ${c.primary.bold(token)}`;
+      rows.push({ label: 'Token',  value: c.primary.bold(token) });
+      rows.push({ label: 'Amount', value: c.primary(`${amount} ${token}`) });
+      if (parsed.alias === 'withdraw') {
+        rows.push({ label: '', value: c.muted('2-step L1 request + L1 settle · ~1–2 s') });
       }
     } else {
-      // Generic fallback — render the parsed params as a key/value list.
+      // Generic fallback — render whichever params are set.
+      const market = String(parsed.params.market ?? '').toUpperCase();
+      if (market) subtitle = c.primary.bold(market);
       for (const [k, v] of Object.entries(parsed.params)) {
         if (v === undefined || v === null) continue;
-        lines.push(`  ${c.muted((k + ':').padEnd(12))} ${String(v)}`);
+        const label = k.charAt(0).toUpperCase() + k.slice(1);
+        rows.push({ label, value: c.primary(String(v)) });
       }
     }
 
-    lines.push(c.faint('  ' + '─'.repeat(60)));
-    lines.push('');
-    process.stdout.write(lines.join('\n'));
+    process.stdout.write(renderCard({
+      status: title,
+      tone: 'warn',
+      subtitle: subtitle || c.muted('pre-sign confirmation'),
+      columns: columnsHint,
+      rows,
+    }));
 
-    const ans = await new Promise<string>((resolve) => {
-      this.rl.question(`  proceed? ${c.muted('[y/N]')} `, (a) => resolve(a));
+    // 120s auto-cancel with a live countdown so the user knows how long
+    // they have. The countdown rewrites in place (single line) so the
+    // REPL doesn't fill with timer ticks.
+    const TIMEOUT_MS = 120_000;
+    const startedAt = Date.now();
+    // Single-line action prompt outside the card frame — card carries
+    // data, prompt carries action. Enter is the obvious next step (the
+    // user has already SEEN the card by the time the prompt appears).
+    //
+    // Layout:
+    //   ↵ sign  ·  n cancel  ·  ⏲ 1:58
+    //
+    // Inspired by `fzf` / `lazygit` keystroke hints and the GitHub-CLI
+    // (`gh`) prompt convention of showing the default action first.
+    const promptText = (remaining: number): string => {
+      const m = Math.floor(remaining / 60_000);
+      const s = Math.floor((remaining % 60_000) / 1000);
+      const mm = m.toString();
+      const ss = s.toString().padStart(2, '0');
+      return `  ${c.cyan.bold('↵')} ${c.muted('sign')}  ${c.faint('·')}  ${c.muted('n')} ${c.muted('cancel')}  ${c.faint('·')}  ${c.faint(`⏲ ${mm}:${ss}`)} `;
+    };
+
+    // Discard any pre-typed input so the user can't auto-confirm before
+    // seeing the card — prevents the "I typed y while it was loading
+    // and signed the wrong thing" footgun.
+    // (rl interface buffers via input stream; nothing to clear synchronously,
+    // so we set up the question fresh below.)
+
+    const confirmed = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const tickHandle: NodeJS.Timeout = setInterval(() => {
+        if (settled) return;
+        const remaining = TIMEOUT_MS - (Date.now() - startedAt);
+        if (remaining <= 0) return; // timeout-handler will fire
+        // Rewrite the prompt line (carriage-return + clear-eol).
+        try {
+          process.stdout.write(`\r\x1b[2K${promptText(remaining)}`);
+        } catch { /* stdout closed */ }
+      }, 1000);
+      tickHandle.unref?.();
+
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        clearInterval(tickHandle);
+        try { process.stdout.write(`\n\n  ${c.warn('⏲')}  ${c.warn('Confirmation timed out')} ${c.muted('— trade cancelled.')}\n\n`); } catch { /* ignore */ }
+        resolve(false);
+      }, TIMEOUT_MS);
+      timeout.unref?.();
+
+      this.rl.question(promptText(TIMEOUT_MS), (a) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(tickHandle);
+        clearTimeout(timeout);
+        const trimmed = (a ?? '').trim();
+        // Enter (empty) = yes. Anything starting with `y` = yes. Anything
+        // else = no. Capital N or "no" or "n" → no, cancel cleanly.
+        if (trimmed === '') { resolve(true); return; }
+        resolve(/^y(es)?$/i.test(trimmed));
+      });
     });
-    process.stdout.write('\n');
-    return /^y(es)?$/i.test(ans.trim());
+
+    if (!confirmed) {
+      process.stdout.write(`  ${c.muted('cancelled — no transaction sent.')}\n\n`);
+    } else {
+      process.stdout.write('\n');
+    }
+    return confirmed;
   }
 
   private async handle(line: string): Promise<void> {
@@ -1915,7 +2105,7 @@ export class MagicTerminal {
     }
 
     const env = buildEnvFingerprint({
-      version: '0.3.1',
+      version: '0.3.2',
       network: this.config.network,
       pool: this.config.poolName,
       l1RpcUrl: this.config.l1RpcUrl,

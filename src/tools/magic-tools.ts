@@ -1105,14 +1105,18 @@ export const magicOpen: ToolDefinition = {
       if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
       if (params.sl) rows.push({ label: 'Stop Loss',   value: c.short(formatPrice(params.sl as number)) });
 
+      // Standardised subtitle — same shape as open/close/reverse cards
+      // (`SOL · LONG · 2x`) with a "merged" footer dot. All trade cards
+      // share the same theme so the user reads them at the same speed.
       let card = renderCard({
         status: 'Position Increased',
         tone: 'open',
-        subtitle: `${c.primary.bold(targetMarket)}  ${sideColor.bold(targetSide.toUpperCase())}  ${DOT}  ${c.muted('merged with existing')}`,
+        subtitle: `${marketHeader(targetMarket, targetSide, newLev)}  ${DOT}  ${c.muted('merged')}`,
         columns: 1,
         rows,
         url: solscanTx(r.txSignature, client.network),
       });
+      void sideColor; // referenced only for legacy parity
       if (triggerNotes.length > 0) {
         card += '\n' + triggerNotes.map((n) => `  ${c.warn('⚠')} ${c.muted(n)}`).join('\n') + '\n';
       }
@@ -1248,7 +1252,6 @@ export const magicAddCollateral: ToolDefinition = {
     );
     const sym = String(params.market).toUpperCase();
     const sideStr = String(params.side);
-    const sideColor = sideStr === 'long' ? c.long : c.short;
     // Format the amount in token-native units when not USDC, else USD.
     const amountLabel = tokenSymbol && tokenSymbol !== 'USDC'
       ? c.long(`+${(params.amount as number).toLocaleString(undefined, { maximumFractionDigits: 6 })} ${tokenSymbol}`)
@@ -1258,7 +1261,7 @@ export const magicAddCollateral: ToolDefinition = {
       message: renderCard({
         status: 'Collateral Added',
         tone: 'open',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        subtitle: marketHeader(sym, sideStr),
         columns: 1,
         rows: [
           { label: 'Amount', value: amountLabel },
@@ -1291,13 +1294,12 @@ export const magicRemoveCollateral: ToolDefinition = {
     );
     const sym = String(params.market).toUpperCase();
     const sideStr = String(params.side);
-    const sideColor = sideStr === 'long' ? c.long : c.short;
     return {
       success: true,
       message: renderCard({
         status: 'Collateral Removed',
         tone: 'close',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        subtitle: marketHeader(sym, sideStr),
         columns: 1,
         rows: [{ label: 'Amount', value: c.short(`-${formatUsd(params.amount as number)}`) }],
         url: solscanTx(result.txSignature, client.network),
@@ -1717,13 +1719,13 @@ export const magicPartialClose: ToolDefinition = {
 
     const r = await client.decreasePosition(market, side, sizeUsd);
     const sym = market.toUpperCase();
-    const sideColor = side === 'long' ? c.long : c.short;
     return {
       success: true,
       message: renderCard({
-        status: 'Position Partial Close',
+        status: 'Partial Close',
         tone: 'close',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(side.toUpperCase())}`,
+        // Same subtitle shape as the other trade cards.
+        subtitle: marketHeader(sym, side),
         columns: 1,
         rows: [{ label: 'Closed', value: c.short(`-${formatUsd(sizeUsd)}`) }],
         url: solscanTx(r.txSignature, client.network),
@@ -1825,7 +1827,6 @@ export const magicIncrease: ToolDefinition = {
 
     const r = await client.increasePosition(sym, targetSide, addSize, addColl);
 
-    const sideColor = sideStr === 'long' ? c.long : c.short;
     const rows: Array<{ label: string; value: string }> = [];
     if (existing) {
       rows.push({ label: 'Existing',   value: c.muted(`${formatUsd(existing.sizeUsd)} @ ${existing.leverage.toFixed(2)}x`) });
@@ -1848,7 +1849,7 @@ export const magicIncrease: ToolDefinition = {
       message: renderCard({
         status: 'Position Increased',
         tone: 'open',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        subtitle: marketHeader(sym, sideStr),
         columns: 1,
         rows,
         url: solscanTx(r.txSignature, client.network),
@@ -1883,9 +1884,8 @@ export const magicPlaceLimit: ToolDefinition = {
     );
     const market = String(params.market).toUpperCase();
     const sideStr = String(params.side);
-    const sideColor = sideStr === 'long' ? c.long : c.short;
     const lev = params.leverage as number;
-    const subtitle = `${c.primary.bold(market)}  ${sideColor.bold(sideStr.toUpperCase())} ${DOT} ${c.muted(`${lev}x`)}`;
+    const subtitle = marketHeader(market, sideStr, lev);
 
     const rows: Array<{ label: string; value: string }> = [
       { label: 'Limit Price',  value: c.primary(formatPrice(params.limitPrice as number)) },
@@ -2289,13 +2289,12 @@ export const magicTriggerOrder: ToolDefinition = {
     );
     const label = params.isStopLoss ? 'Stop Loss' : 'Take Profit';
     const sideStr = String(side);
-    const sideColor = sideStr === 'long' ? c.long : c.short;
     return {
       success: true,
       message: renderCard({
         status: `${label} Set`,
         tone: params.isStopLoss ? 'warn' : 'open',
-        subtitle: `${c.primary.bold(market)}  ${sideColor.bold(sideStr.toUpperCase())}`,
+        subtitle: marketHeader(market, sideStr),
         columns: 1,
         rows: [
           { label: 'Trigger', value: c.primary(formatPrice(params.price as number)) },
@@ -2355,9 +2354,8 @@ export const magicSetTriggers: ToolDefinition = {
     }
 
     const sym = market.toUpperCase();
-    const sideStr = String(side).toUpperCase();
-    const sideColor = side === 'long' ? c.long : c.short;
-    const subtitle = `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}`;
+    const sideStr = String(side);
+    const subtitle = marketHeader(sym, sideStr);
     const rows: Array<{ label: string; value: string }> = [];
     // Show the price for each trigger first (kept tight & uniform). Tx URLs
     // go in a footer-style row when there's exactly one — otherwise we
