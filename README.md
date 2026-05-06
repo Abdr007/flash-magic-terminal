@@ -42,16 +42,23 @@ Everything a power user wants from a serious trading desk — without leaving th
 ## Install
 
 ```bash
-git clone https://github.com/Abdr007/flash-magic-terminal.git
-cd flash-magic-terminal
-npm install
-npm run build
-npm install -g .          # exposes the `magic` binary globally
+# macOS via Homebrew
+brew tap Abdr007/flash-magic
+brew install flash-magic
+
+# Linux / macOS via npm (Node 22+)
+npm install -g flash-magic-terminal
 ```
 
+Then:
+
 ```bash
-magic
+magic            # interactive REPL — runs first-run wizard automatically
+magic init       # one-prompt setup wizard (or run with --quick for zero prompts)
+magic markets    # one-shot: list every tradable asset
 ```
+
+Both `magic` and `flash-magic` binaries ship — use the latter on systems where `magic` collides with ImageMagick.
 
 > Requires **Node 22+**. Tested on macOS and Linux.
 
