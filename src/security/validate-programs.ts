@@ -51,16 +51,25 @@ const BASE_ALLOWED = Object.freeze(
 );
 
 let ALLOWED: ReadonlySet<string> = BASE_ALLOWED;
+// Bump on every allowlist change so callers caching "trusted ix" decisions
+// can detect that their cached verdict is stale and re-validate.
+let ALLOWED_VERSION = 1;
 
 /** Re-seed the whitelist with extra programs (e.g. pool-specific IDs from PoolConfig). */
 export function extendAllowedPrograms(extra: Iterable<string>): void {
   const next = new Set<string>(BASE_ALLOWED);
   for (const id of extra) next.add(id);
   ALLOWED = Object.freeze(next);
+  ALLOWED_VERSION += 1;
 }
 
 export function getAllowedPrograms(): ReadonlySet<string> {
   return ALLOWED;
+}
+
+/** Monotonically-increasing version that bumps every time the allowlist changes. */
+export function getAllowlistVersion(): number {
+  return ALLOWED_VERSION;
 }
 
 /** Throws if any instruction targets an unapproved program. */

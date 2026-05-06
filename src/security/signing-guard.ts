@@ -88,6 +88,16 @@ export class SigningGuard {
   checkTradeLimits(params: { collateral: number; leverage: number; sizeUsd: number; market: string }): TradeLimitCheck {
     const { collateral, leverage, sizeUsd } = params;
 
+    // Defense-in-depth: NaN comparisons return false, so without this gate a
+    // NaN size/collateral/leverage would silently pass every `> max` check.
+    // Reject before the per-field checks see undefined math.
+    if (!Number.isFinite(collateral) || !Number.isFinite(leverage) || !Number.isFinite(sizeUsd)) {
+      return { allowed: false, reason: 'invalid trade parameters (non-finite collateral / leverage / size)' };
+    }
+    if (collateral < 0 || leverage < 0 || sizeUsd < 0) {
+      return { allowed: false, reason: 'invalid trade parameters (negative collateral / leverage / size)' };
+    }
+
     if (this.config.maxCollateralPerTrade > 0 && collateral > this.config.maxCollateralPerTrade) {
       return {
         allowed: false,
@@ -181,11 +191,18 @@ export class SigningGuard {
     }
   }
 
+  /**
+   * Update timestamps after a successful trade send. NOTE: `checkRateLimit`
+   * already pushes a timestamp and updates `lastSigningTime` when it reserves
+   * the slot — we do NOT push another one here, otherwise every trade would
+   * count as two and effectively halve the configured `maxTradesPerMinute`.
+   * Window is unified to 60s (matches `checkRateLimit`'s filter window).
+   */
   recordSigning(): void {
     const now = performance.now();
     this.lastSigningTime = now;
-    const twoMinutesAgo = now - 120_000;
-    this.signingTimestamps = this.signingTimestamps.filter((t) => t > twoMinutesAgo);
+    const oneMinuteAgo = now - 60_000;
+    this.signingTimestamps = this.signingTimestamps.filter((t) => t > oneMinuteAgo);
     if (this.signingTimestamps.length > MAX_SIGNING_HISTORY) {
       this.signingTimestamps = this.signingTimestamps.slice(-MAX_SIGNING_HISTORY);
     }

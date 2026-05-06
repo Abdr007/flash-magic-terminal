@@ -122,9 +122,15 @@ export class Logger {
       .replace(/api[_-]?key=[^&\s"]+/gi, 'api_key=***')
       .replace(/sk-ant-[^\s"]+/g, 'sk-ant-***')
       .replace(/gsk_[^\s"]+/g, 'gsk_***')
+      // Telegram bot tokens have the shape `<digits>:<35+ urlsafe>` and most
+      // commonly appear inline in URLs (api.telegram.org/bot<token>/...).
+      .replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>')
+      .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, '<bot-token>')
       // Likely ed25519 private key (88-char base58). Tx signatures are 64-87 chars and stay readable.
       .replace(/[1-9A-HJ-NP-Za-km-z]{88}/g, (m) => m.slice(0, 8) + '***REDACTED***')
-      .replace(/https?:\/\/[^\s"']+/g, (url) => {
+      // Only collapse URLs that carry an obvious credential — keep the full
+      // path otherwise so audit-log Solscan-style links remain useful.
+      .replace(/https?:\/\/[^\s"']*(?:api[_-]?key=|auth=|token=|@)[^\s"']*/gi, (url) => {
         try { return new URL(url).origin + '/***'; } catch { return url; }
       });
   }
@@ -192,7 +198,11 @@ export class Logger {
     const colorFn = LEVEL_COLORS[entry.level];
     const label = colorFn(`[${LEVEL_LABELS[entry.level]}]`);
     const cat = chalk.dim(`[${entry.category}]`);
-    const msg = entry.level >= LogLevel.Error ? chalk.red(entry.message) : entry.message;
+    // Apply the same scrubber to console output that file output uses, so a
+    // shared screenshot or recorded terminal session can't leak api keys,
+    // bot tokens, or credentialed URLs.
+    const scrubbed = this.scrub(entry.message);
+    const msg = entry.level >= LogLevel.Error ? chalk.red(scrubbed) : scrubbed;
     console.error(`  ${label} ${cat} ${msg}`);
   }
 }

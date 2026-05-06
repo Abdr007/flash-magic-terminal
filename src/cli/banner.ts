@@ -8,9 +8,25 @@
 
 import figlet from 'figlet';
 import gradient from 'gradient-string';
+import { createRequire } from 'module';
 import { c, BRAND, DIAMOND } from './magic-theme.js';
 
+const require = createRequire(import.meta.url);
+let BANNER_VERSION = '0.1.0';
+try {
+  // Read once at import time — package.json is colocated with the build.
+  const pkg = require('../../package.json') as { version?: string };
+  if (pkg.version) BANNER_VERSION = pkg.version;
+} catch {
+  // Fallback to literal default.
+}
+
 const flashGradient = gradient([BRAND.teal, BRAND.cyan, BRAND.yellow]);
+
+// Honor NO_COLOR + non-TTY (piping/CI) — gradient-string emits raw ANSI even when
+// chalk has been disabled, so we must gate it ourselves.
+const useColor = !process.env.NO_COLOR && process.stdout.isTTY;
+const tint = (line: string): string => (useColor ? flashGradient(line) : line);
 
 export interface BannerInfo {
   network: 'mainnet-beta' | 'devnet';
@@ -26,27 +42,46 @@ export interface BannerInfo {
  * info here because the wallet hasn't been chosen yet.
  */
 export function renderHero(): string {
-  const flash = figlet.textSync('FLASH', {
-    font: 'ANSI Shadow',
-    horizontalLayout: 'default',
-    verticalLayout: 'default',
-  });
+  const cols = process.stdout.columns ?? 80;
+  // figlet "FLASH" in ANSI Shadow is ~36 chars wide. Below ~50 cols (mobile, tmux
+  // splits, narrow CI logs) it shears across line wraps — fall back to a compact
+  // single-line banner so the first impression stays clean.
+  const wide = cols >= 60;
+  const dividerWidth = Math.max(20, Math.min(72, cols - 2));
+
+  let figletLines: string[] = [];
+  if (wide) {
+    try {
+      const flash = figlet.textSync('FLASH', {
+        font: 'ANSI Shadow',
+        horizontalLayout: 'default',
+        verticalLayout: 'default',
+      });
+      figletLines = flash.split('\n').filter((l) => l.trim().length > 0);
+    } catch {
+      // figlet font not bundled (rare but possible on alpine / pkg'd binaries).
+      figletLines = [];
+    }
+  }
 
   const lines: string[] = [];
   lines.push('');
-  lines.push(c.faint('  ' + '━'.repeat(72)));
+  lines.push(c.faint('  ' + '━'.repeat(dividerWidth)));
   lines.push('');
-  for (const line of flash.split('\n')) {
-    if (line.trim().length === 0) continue;
-    lines.push('   ' + flashGradient(line));
+  if (figletLines.length > 0) {
+    for (const line of figletLines) {
+      lines.push('   ' + tint(line));
+    }
+  } else {
+    lines.push(`   ${tint('FLASH')}`);
   }
   lines.push('');
   lines.push(
-    `   ${DIAMOND}  ${c.teal.bold('MAGIC TERMINAL')}  ${c.muted('v0.1')}` +
+    `   ${DIAMOND}  ${c.teal.bold('MAGIC TERMINAL')}  ${c.muted(`v${BANNER_VERSION}`)}` +
       `            ${c.muted('sub-second perpetuals on MagicBlock ER')}`,
   );
   lines.push('');
-  lines.push(c.faint('  ' + '━'.repeat(72)));
+  lines.push(c.faint('  ' + '━'.repeat(dividerWidth)));
   lines.push('');
   return lines.join('\n');
 }

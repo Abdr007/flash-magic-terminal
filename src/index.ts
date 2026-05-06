@@ -133,11 +133,20 @@ async function main(): Promise<void> {
   process.on('uncaughtException', (err) => {
     logger.error('fatal', 'uncaughtException', { error: err.message, stack: err.stack });
     process.stdout.write(`${chalk.red('fatal: ')}${err.message}\n`);
+    // Best-effort: zero the secret-key buffer before crashing so a core dump
+    // or post-mortem doesn't surface live key material.
+    try { walletManager.disconnect(); } catch { /* nothing left to do */ }
     process.exit(1);
   });
   process.on('unhandledRejection', (reason) => {
     const msg = reason instanceof Error ? reason.message : String(reason);
     logger.error('fatal', 'unhandledRejection', { error: msg });
+  });
+  // SIGPIPE: when piped output's reader closes early (e.g. `magic | head`),
+  // node would raise EPIPE on the next stdout.write. Ignore it and exit cleanly.
+  process.on('SIGPIPE', () => {
+    try { walletManager.disconnect(); } catch { /* ignore */ }
+    process.exit(0);
   });
 
   await terminal.start();

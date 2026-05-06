@@ -44,6 +44,17 @@ class StateReconciler {
   private lastSnapshot: ReconcileSnapshot | null = null;
   private inflight: Promise<ReconcileSnapshot | null> | null = null;
   private firstReconcileDone = false;
+  // Generational counter — incremented on every wallet switch. doReconcile
+  // captures the gen at the start of its async work and discards results that
+  // arrive after a switch. Without this, a slow getPositions() against the
+  // PREVIOUS wallet can clobber `lastSnapshot` AFTER `setClient(newWallet)`
+  // has already cleared it, leaking the old wallet's positions into the new
+  // session. Same idea protects against a reconcile racing an in-flight trade.
+  private generation = 0;
+  // Set when the client is sending a trade — reconciler skips its tick to
+  // avoid overwriting state with a basket read that doesn't yet reflect the
+  // just-submitted trade (ER fast-confirms but L1 replication has a window).
+  private tradeInFlight = 0;
 
   /**
    * Set or replace the active client. Idempotent for the same instance — the
@@ -52,9 +63,13 @@ class StateReconciler {
    */
   setClient(client: MagicTradeClient | null): void {
     if (this.client === client) return;
+    this.generation += 1;
     this.client = client;
     this.firstReconcileDone = false;
     this.lastSnapshot = null;
+    // Drop any in-flight Promise reference so a stale resolution can't race
+    // a newly issued reconcile under the same gen.
+    this.inflight = null;
     if (client && !this.timer) this.start();
     if (!client && this.timer) this.stop();
     if (client) {
@@ -64,6 +79,10 @@ class StateReconciler {
       t.unref?.();
     }
   }
+
+  /** Mark a trade as in-flight; reconciler skips while this is non-zero. */
+  beginTrade(): void { this.tradeInFlight += 1; }
+  endTrade(): void { this.tradeInFlight = Math.max(0, this.tradeInFlight - 1); }
 
   /** Begin periodic reconcile. Idempotent. No-op when no client is attached. */
   start(): void {
@@ -109,6 +128,10 @@ class StateReconciler {
   private async doReconcile(): Promise<ReconcileSnapshot | null> {
     const client = this.client;
     if (!client) return null;
+    if (this.tradeInFlight > 0) return this.lastSnapshot; // skip during user-initiated trade
+    // Capture the wallet/client generation at the start of the async work so
+    // we can discard results that arrive after a wallet switch.
+    const startGen = this.generation;
     const logger = getLogger();
     try {
       const [positions, basket, balances] = await Promise.all([
@@ -119,6 +142,8 @@ class StateReconciler {
           new Map() as Awaited<ReturnType<typeof client.getAvailableBalances>>,
         ),
       ]);
+      // Discard results from a prior generation — wallet switched mid-fetch.
+      if (startGen !== this.generation) return null;
 
       const cleanPositions = positions
         .filter((p) => Number.isFinite(p.sizeUsd) && Number.isFinite(p.collateralUsd) && p.sizeUsd > 0)

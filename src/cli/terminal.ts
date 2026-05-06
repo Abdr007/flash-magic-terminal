@@ -202,6 +202,33 @@ interface ParsedCommand {
   params: Record<string, unknown>;
 }
 
+/**
+ * Verbs that issue an on-chain signature. When `MAGIC_AUTO_CONFIRM=false`,
+ * the terminal renders a preview and requires explicit `y` before dispatch.
+ * Pure-read commands (`portfolio`, `markets`, `dashboard`, …) are excluded —
+ * confirming every status query would be obnoxious without adding safety.
+ */
+const SIGNING_VERBS = new Set<string>([
+  'open',
+  'close',
+  'reverse',
+  'increase',
+  'partial-close',
+  'add-collateral',
+  'remove-collateral',
+  'place-limit',
+  'cancel',
+  'cancel-limit',
+  'cancel-trigger',
+  'trigger-order',
+  'set-triggers',
+  'liquidate',
+  'close-all',
+  'deposit',
+  'withdraw',
+  'settle',
+]);
+
 const N = (s: string | undefined): number | undefined => {
   if (!s) return undefined;
   const m = s.match(/^(\d+(?:\.\d+)?)(?:x)?$/i);
@@ -768,6 +795,71 @@ export class MagicTerminal {
   }
 
   /** Route a single command line. */
+  /**
+   * Render a brief preview card for a money-touching command and prompt the
+   * user for `y` before signing. Returns true if the user confirmed.
+   *
+   * For `open` we call `previewOpen()` so entry / liq / fee / size are exact;
+   * for everything else we render the parsed parameters since the on-chain
+   * effect is fully described by them.
+   */
+  private async confirmTrade(parsed: ParsedCommand): Promise<boolean> {
+    const lines: string[] = [];
+    lines.push(c.faint('  ' + '─'.repeat(60)));
+    lines.push(`  ${c.warn('CONFIRM')} ${c.teal.bold(parsed.alias)}`);
+
+    if (parsed.alias === 'open') {
+      const market = String(parsed.params.market ?? '').toUpperCase();
+      const sideStr = String(parsed.params.side ?? 'long').toLowerCase();
+      const collateral = Number(parsed.params.collateral ?? 0);
+      const leverage = Number(parsed.params.leverage ?? 0);
+      const collateralToken = parsed.params.collateralToken
+        ? String(parsed.params.collateralToken).toUpperCase()
+        : 'USDC';
+
+      // Best-effort live preview. If it fails (no client / RPC down) we still
+      // show the parsed numbers so the user can sanity-check the inputs.
+      try {
+        const { buildMagicClient } = await import('../tools/magic-tools.js');
+        const { TradeSide } = await import('../types/index.js');
+        const client = buildMagicClient(this.context);
+        const side = sideStr === 'short' ? TradeSide.Short : TradeSide.Long;
+        const preview = await client.previewOpen(market, side, collateral, leverage, collateralToken);
+        const fmtUsd = (v: number): string =>
+          `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        lines.push(`  ${c.muted('market    ')} ${market} ${sideStr.toUpperCase()} ${leverage}×`);
+        lines.push(`  ${c.muted('collateral')} ${fmtUsd(collateral)} ${collateralToken}`);
+        lines.push(`  ${c.muted('size      ')} ${fmtUsd(preview.sizeUsd)}`);
+        lines.push(`  ${c.muted('entry     ')} ${fmtUsd(preview.entryPrice)}`);
+        lines.push(`  ${c.muted('liq       ')} ${fmtUsd(preview.liquidationPrice)}`);
+        lines.push(`  ${c.muted('fee       ')} ${fmtUsd(preview.feeUsd)}`);
+        if (preview.swapRequired) {
+          lines.push(`  ${c.warn('  swap')}      ${collateralToken} → ${preview.lockSymbol} (extra slippage)`);
+        }
+      } catch (err) {
+        lines.push(`  ${c.muted('preview unavailable: ')}${(err as Error).message}`);
+        lines.push(`  ${c.muted('market    ')} ${market} ${sideStr.toUpperCase()} ${leverage}×`);
+        lines.push(`  ${c.muted('collateral')} ${collateral} ${collateralToken}`);
+      }
+    } else {
+      // Generic fallback — render the parsed params as a key/value list.
+      for (const [k, v] of Object.entries(parsed.params)) {
+        if (v === undefined || v === null) continue;
+        lines.push(`  ${c.muted((k + ':').padEnd(12))} ${String(v)}`);
+      }
+    }
+
+    lines.push(c.faint('  ' + '─'.repeat(60)));
+    lines.push('');
+    process.stdout.write(lines.join('\n'));
+
+    const ans = await new Promise<string>((resolve) => {
+      this.rl.question(`  proceed? ${c.muted('[y/N]')} `, (a) => resolve(a));
+    });
+    process.stdout.write('\n');
+    return /^y(es)?$/i.test(ans.trim());
+  }
+
   private async handle(line: string): Promise<void> {
     const lower = line.toLowerCase();
     if (lower === 'help' || lower === '?') {
@@ -816,6 +908,19 @@ export class MagicTerminal {
     if (!parsed) {
       process.stdout.write(`${chalk.red('unknown command: ')}${line}\n${c.muted("type 'help' to see commands")}\n`);
       return;
+    }
+
+    // Pre-sign confirmation gate. When `MAGIC_AUTO_CONFIRM=false`, render a
+    // one-shot preview of money-touching commands and require explicit `y`
+    // before dispatch. Default-on (`MAGIC_AUTO_CONFIRM=true`) preserves the
+    // fast trading flow this terminal targets, but a power user trading from
+    // a shared host or via paste is one env var away from a real preview step.
+    if (!this.config.autoConfirm && SIGNING_VERBS.has(parsed.alias)) {
+      const proceed = await this.confirmTrade(parsed);
+      if (!proceed) {
+        process.stdout.write(c.muted('  cancelled.\n'));
+        return;
+      }
     }
 
     const startedAt = Date.now();
@@ -1161,7 +1266,14 @@ export class MagicTerminal {
     try { (await import('../network/rpc-manager.js')).getRpcManager()?.stopHealthMonitor(); } catch { /* ignore */ }
     try { (await import('../core/state-reconciliation.js')).getReconciler()?.stop(); } catch { /* ignore */ }
     try { await (await import('../data/volume-indexer.js')).getVolumeIndexer()?.stop(); } catch { /* ignore */ }
+    // ER health monitor was registered as a global singleton; explicitly
+    // tear it down so its 30s probe doesn't keep firing post-shutdown and
+    // try to write to a closed stdout.
+    try { (await import('../monitor/magic-er-health.js')).stopErHealthMonitor(); } catch { /* ignore */ }
     shutdownMagicClients();
+    // Best-effort: zero the secret-key buffer on graceful shutdown so a
+    // process snapshot taken right after exit doesn't capture key material.
+    try { this.walletManager.disconnect(); } catch { /* ignore */ }
   }
 }
 

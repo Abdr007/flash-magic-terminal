@@ -156,6 +156,11 @@ export class VolumeIndexer {
 
   private record(ev: VolumeEvent): void {
     this.events.push(ev);
+    // Memory bound: compaction only runs every hour but a busy market can ship
+    // thousands of events per hour. Force an in-memory compaction once we
+    // cross the soft cap so getVolumes()/getStats() don't get O(N) slow and
+    // RSS doesn't grow without bound between hourly compactions.
+    if (this.events.length > 20_000) this.compact();
     if (this.appendFailures >= VolumeIndexer.MAX_APPEND_FAILURES) {
       // Disk persistence is dead — keep accumulating in memory only so the
       // monitor stays accurate, but stop hammering the FS.

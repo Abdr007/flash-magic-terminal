@@ -38,17 +38,61 @@ export interface MagicAlertConfig {
   discord?: { webhookUrl: string };
 }
 
+/**
+ * Validate a webhook URL: https only, no embedded credentials, public host
+ * (no loopback / RFC1918 / link-local / mDNS) so a misconfigured env var
+ * can't be used to SSRF the cloud metadata service or an internal service.
+ */
+function validateWebhookUrl(raw: string, label: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    log.warn('magic-alerts', `${label} URL is not a valid URL — ignoring`);
+    return null;
+  }
+  if (u.protocol !== 'https:') {
+    log.warn('magic-alerts', `${label} URL must be https — ignoring`);
+    return null;
+  }
+  if (u.username || u.password) {
+    log.warn('magic-alerts', `${label} URL has embedded credentials — ignoring`);
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  // Block loopback, link-local, .local mDNS, and obvious private ranges.
+  const blocked =
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host.startsWith('127.') ||
+    host.startsWith('169.254.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    host.endsWith('.local');
+  if (blocked) {
+    log.warn('magic-alerts', `${label} URL points to a private host — ignoring`);
+    return null;
+  }
+  return u.toString();
+}
+
 export class MagicAlertMonitor {
   private timer: ReturnType<typeof setInterval> | null = null;
   private state = new Map<string, PositionRiskState>();
   private interval: number;
   private telegram?: { botToken: string; chatId: string };
   private discord?: { webhookUrl: string };
+  private ticking = false;
 
   constructor(private readonly client: MagicTradeClient, cfg?: MagicAlertConfig) {
     this.interval = cfg?.intervalMs ?? 60_000;
     this.telegram = cfg?.telegram ?? this.telegramFromEnv();
-    this.discord = cfg?.discord ?? this.discordFromEnv();
+    const discord = cfg?.discord ?? this.discordFromEnv();
+    if (discord) {
+      const validated = validateWebhookUrl(discord.webhookUrl, 'discord');
+      this.discord = validated ? { webhookUrl: validated } : undefined;
+    }
   }
 
   private telegramFromEnv(): { botToken: string; chatId: string } | undefined {
@@ -64,10 +108,27 @@ export class MagicAlertMonitor {
 
   start(): void {
     if (this.timer) return;
-    void this.tick();
-    this.timer = setInterval(() => void this.tick(), this.interval);
+    void this.runTick();
+    this.timer = setInterval(() => void this.runTick(), this.interval);
     this.timer.unref?.();
     log.info('magic-alerts', `started — interval=${this.interval}ms tg=${!!this.telegram} discord=${!!this.discord}`);
+  }
+
+  /**
+   * Re-entrancy guard. setInterval(async) does not wait for the previous tick
+   * to finish, so a slow webhook (5s timeout × N alerts) can pile up overlapping
+   * ticks. Skip if a tick is already in flight.
+   */
+  private async runTick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      await this.tick();
+    } catch (err) {
+      log.warn('magic-alerts', `tick failed: ${(err as Error).message}`);
+    } finally {
+      this.ticking = false;
+    }
   }
 
   stop(): void {
@@ -167,7 +228,10 @@ export class MagicAlertMonitor {
           signal: AbortSignal.timeout(5_000),
         });
       } catch (err) {
-        log.warn('magic-alerts', `telegram send failed: ${(err as Error).message}`);
+        // Strip the bot token from the error message — fetch errors often
+        // include the failing URL, and the token is in the URL path.
+        const safe = redactBotToken((err as Error).message, this.telegram.botToken);
+        log.warn('magic-alerts', `telegram send failed: ${safe}`);
       }
     }
     if (this.discord) {
@@ -179,10 +243,16 @@ export class MagicAlertMonitor {
           signal: AbortSignal.timeout(5_000),
         });
       } catch (err) {
-        log.warn('magic-alerts', `discord send failed: ${(err as Error).message}`);
+        // Discord webhook URLs include a secret token; redact the whole URL.
+        const safe = (err as Error).message.replace(this.discord.webhookUrl, '<discord-webhook>');
+        log.warn('magic-alerts', `discord send failed: ${safe}`);
       }
     }
   }
+}
+
+function redactBotToken(message: string, token: string): string {
+  return message.split(token).join('<bot-token>');
 }
 
 let _global: MagicAlertMonitor | null = null;

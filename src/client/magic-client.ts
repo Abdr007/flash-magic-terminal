@@ -272,6 +272,12 @@ export class MagicTradeClient {
       clearInterval(this.oracleTimer);
       this.oracleTimer = null;
     }
+    // Cancel any pending ER tx-status polls so they don't fire after the REPL
+    // has closed and try to write to a closed stdout.
+    for (const handle of this.pendingPollTimers) {
+      try { clearTimeout(handle); } catch { /* ignore */ }
+    }
+    this.pendingPollTimers.clear();
   }
 
   /**
@@ -443,7 +449,11 @@ export class MagicTradeClient {
     } catch (err) {
       throw new Error(mapSdkError(err, 'price'));
     }
-    const price = priceToNumber(result.entryPrice as { price: BN; exponent: number });
+    const entry = result.entryPrice as { price: BN; exponent: number };
+    const price = priceToNumber(entry);
+    // Remember the chain's exponent for this symbol so later TP/SL/limit
+    // serialization uses the right scale rather than a hard-coded -8.
+    rememberOracleExponent(targetSymbol, entry.exponent);
     // Populate the cache so the next open()/reverse()/etc. skips this simulate.
     // Previously only the background warmer did this, which meant the very
     // first trade always paid the ~300-500ms simulate cost.
@@ -520,11 +530,13 @@ export class MagicTradeClient {
       ts: Date.now(),
     };
 
+    const entryQuote = quote.entryPrice as { price: BN; exponent: number };
+    rememberOracleExponent(targetSymbol, entryQuote.exponent);
     return {
       targetSymbol,
       lockSymbol,
       collateralSymbol,
-      entryPrice: priceToNumber(quote.entryPrice as { price: BN; exponent: number }),
+      entryPrice: priceToNumber(entryQuote),
       liquidationPrice: priceToNumber(quote.liquidationPrice as { price: BN; exponent: number }),
       sizeUsd: Number((quote.sizeUsd as BN).toString()) / USD_POWER,
       collateralUsd: Number((quote.collateralUsd as BN).toString()) / USD_POWER,
@@ -634,10 +646,19 @@ export class MagicTradeClient {
 
       type Quote = NonNullable<typeof cachedQuote>['quote'];
       let quote: Quote;
+      let quoteIsCanonical = true; // false → synthesized; sizeAmount may diverge from on-chain
+
+      // Inline TP/SL bundling requires `sizeRawForIx` to match the chain's
+      // actual position size to the token. The synthesized fast-path computes
+      // size from a cached oracle and so can be a few raw units off — the
+      // chain's TP/SL would then close a slightly-wrong slice. When the user
+      // requests inline TP/SL, force the canonical SDK quote path.
+      const requestedInlineTrigger = (tpPriceUsd && tpPriceUsd > 0) || (slPriceUsd && slPriceUsd > 0);
 
       if (cachedQuote && cachedQuote.key === quoteCacheKey && Date.now() - cachedQuote.ts < 5000) {
         quote = cachedQuote.quote;
-      } else if (cachedOracle && cachedOracle > 0) {
+      } else if (cachedOracle && cachedOracle > 0 && !requestedInlineTrigger) {
+        quoteIsCanonical = false;
         // Synthesize a quote locally from the cached oracle. Saves the
         // ~100ms simulate. Fees subtracted at the standard 4 bps.
         const sizeRaw = new BN(Math.floor((sizeUsd / cachedOracle) * 10 ** targetCustody.decimals));
@@ -681,7 +702,11 @@ export class MagicTradeClient {
       }
       const collateralRawForIx = quote.collateralAmount as BN;
       const sizeRawForIx = quote.sizeAmount as BN;
-      const entryPriceForReturn = priceToNumber(quote.entryPrice as { price: BN; exponent: number });
+      const entryQuoteForOpen = quote.entryPrice as { price: BN; exponent: number };
+      // Remember the chain's exponent — TP/SL serialization for non-crypto
+      // markets relies on this.
+      rememberOracleExponent(targetSymbol, entryQuoteForOpen.exponent);
+      const entryPriceForReturn = priceToNumber(entryQuoteForOpen);
       const liqPriceForReturn = priceToNumber(quote.liquidationPrice as { price: BN; exponent: number });
 
       const result = await this.sdk.openPosition(
@@ -699,6 +724,18 @@ export class MagicTradeClient {
       // they close against is created by the preceding open ix in this tx.
       // This preserves the ~0.2s open latency by avoiding two separate ER
       // round-trips and skipping the inter-trade rate-limit cooldown.
+      //
+      // Defensive sanity: if quote was synthesized AND user requested inline
+      // TP/SL, refuse — the synthesized size can differ from on-chain by a
+      // few raw units, which would leave a dust position. The branch above
+      // already forces the canonical path when requestedInlineTrigger=true,
+      // so this assertion documents the invariant rather than re-route.
+      if (requestedInlineTrigger && !quoteIsCanonical) {
+        throw new Error(
+          '[magic-mode] internal invariant: inline TP/SL requested but quote is synthesized. ' +
+          'Refusing to attach triggers with mismatched size.',
+        );
+      }
       const ixs: TransactionInstruction[] = [...result.instructions];
       const additionalSigners = [...result.additionalSigners];
       if (tpPriceUsd && tpPriceUsd > 0) {
@@ -708,7 +745,7 @@ export class MagicTradeClient {
           sdkSide,
           this.poolConfig,
           {
-            triggerPrice: usdToOraclePrice(tpPriceUsd),
+            triggerPrice: usdToOraclePriceFor(targetSymbol, tpPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: false,
           } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
@@ -723,7 +760,7 @@ export class MagicTradeClient {
           sdkSide,
           this.poolConfig,
           {
-            triggerPrice: usdToOraclePrice(slPriceUsd),
+            triggerPrice: usdToOraclePriceFor(targetSymbol, slPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: true,
           } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
@@ -1211,18 +1248,83 @@ export class MagicTradeClient {
     const sdkSide = side === TradeSide.Long ? Side.Long : Side.Short;
     const { lockSymbol } = this.resolveMarket(targetSymbol, side);
     const targetCustody = this.poolConfig.getCustodyFromSymbol(targetSymbol);
-    const colCustody = this.poolConfig.getCustodyFromSymbol(collateralToken.toUpperCase());
+    // The SDK's `increasePositionSize` interprets `colRaw` in the LOCK
+    // custody's decimals (the existing position's collateral leg), NOT in the
+    // `collateralToken` arg. Using the wrong custody here was a 1000× scaling
+    // bug for non-USDC-locked markets (SOL/long, BTC/long, ETH/long): a
+    // user adding "$50 collateral" sent ~$0.05 worth of lamports because
+    // `colCustody.decimals` was 6 (USDC) while the chain expected 9 (SOL).
+    const lockCustody = this.poolConfig.getCustodyFromSymbol(lockSymbol);
 
     const oraclePrice = await this.fetchOraclePrice(targetSymbol, lockSymbol, side);
     if (!Number.isFinite(oraclePrice) || oraclePrice <= 0) {
       throw new Error(`[magic-mode] could not fetch ${targetSymbol} oracle for increase`);
     }
     const sizeDeltaRaw = new BN(Math.floor((addUsd / oraclePrice) * 10 ** targetCustody.decimals));
-    const colRaw = new BN(Math.floor(addCollateralUsd * 10 ** colCustody.decimals));
 
+    // Convert `addCollateralUsd` (USD) to lock-custody raw units. For a stable
+    // lock (USDC/USDT) this is just USD × 10^decimals. For a non-stable lock
+    // (SOL/BTC/ETH) we must price the lock token against USD via its oracle.
+    let colRaw: BN;
+    if (addCollateralUsd <= 0) {
+      colRaw = new BN(0);
+    } else if (lockCustody.isStable) {
+      colRaw = new BN(Math.floor(addCollateralUsd * 10 ** lockCustody.decimals));
+    } else {
+      // Lock is e.g. SOL — fetch SOL/USD to convert. fetchOraclePrice with
+      // (sym, sym) returns the symbol's spot.
+      const lockPrice = await this.fetchOraclePrice(lockSymbol, lockSymbol, side).catch(() => NaN);
+      if (!Number.isFinite(lockPrice) || lockPrice <= 0) {
+        throw new Error(
+          `[magic-mode] cannot price ${lockSymbol} (lock token) for non-stable collateral conversion. ` +
+          `Try setting addCollateralUsd=0 to keep current collateral, or open a new position via 'open' instead.`,
+        );
+      }
+      colRaw = new BN(Math.floor((addCollateralUsd / lockPrice) * 10 ** lockCustody.decimals));
+    }
+    void collateralToken; // currently informational; SDK derives the lock custody itself
+
+    // Defense-in-depth: increasing a position grows risk, so it must respect
+    // the same per-trade size/leverage caps that gate `openPosition`. We use
+    // the inferred leverage of the increment (size delta / collateral added);
+    // when no extra collateral is added, leverage is undefined and we cap on
+    // size only.
+    const incLeverage = addCollateralUsd > 0 ? addUsd / addCollateralUsd : 0;
     const guard = getSigningGuard();
+    const limit = guard.checkTradeLimits({
+      collateral: addCollateralUsd,
+      leverage: incLeverage,
+      sizeUsd: addUsd,
+      market: targetSymbol,
+    });
+    if (!limit.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'increase',
+        market: targetSymbol,
+        side,
+        collateral: addCollateralUsd,
+        leverage: incLeverage,
+        sizeUsd: addUsd,
+        walletAddress: this.walletAddress,
+        result: 'rejected',
+        reason: limit.reason,
+      });
+      throw new Error(limit.reason);
+    }
     const rate = guard.checkRateLimit();
-    if (!rate.allowed) throw new Error(rate.reason);
+    if (!rate.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'increase',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'rate_limited',
+        reason: rate.reason,
+      });
+      throw new Error(rate.reason);
+    }
 
     const lockKey = `${targetSymbol}:${side}`;
     this.acquireTradeLock(lockKey);
@@ -1235,9 +1337,34 @@ export class MagicTradeClient {
         sizeDeltaRaw,
         colRaw,
       );
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.increase');
-      guard.recordSigning();
-      return { txSignature: sig };
+      try {
+        const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.increase');
+        guard.recordSigning();
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'increase',
+          market: targetSymbol,
+          side,
+          collateral: addCollateralUsd,
+          leverage: incLeverage,
+          sizeUsd: addUsd,
+          walletAddress: this.walletAddress,
+          result: 'confirmed',
+          txSignature: sig,
+        });
+        return { txSignature: sig };
+      } catch (err) {
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'increase',
+          market: targetSymbol,
+          side,
+          walletAddress: this.walletAddress,
+          result: 'failed',
+          reason: (err as Error).message,
+        });
+        throw err;
+      }
     } finally {
       this.releaseTradeLock(lockKey);
     }
@@ -1268,19 +1395,59 @@ export class MagicTradeClient {
     if (closeUsd <= 0) throw new Error('[magic-mode] no open position to attach trigger to (or zero size)');
     const deltaSizeRaw = new BN(Math.floor((closeUsd / oraclePrice) * 10 ** targetCustody.decimals));
 
+    const guard = getSigningGuard();
+    const rate = guard.checkRateLimit();
+    if (!rate.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: isStopLoss ? 'limit_order' : 'limit_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'rate_limited',
+        reason: rate.reason,
+      });
+      throw new Error(rate.reason);
+    }
+
     const result = await this.sdk.placeTriggerOrder(
       targetSymbol,
       lockSymbol,
       sdkSide,
       this.poolConfig,
       {
-        triggerPrice: usdToOraclePrice(triggerPriceUsd),
+        triggerPrice: usdToOraclePriceFor(targetSymbol, triggerPriceUsd),
         deltaSizeAmount: deltaSizeRaw,
         isStopLoss,
       } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
     );
-    const sig = await this.sendErIxs(result.instructions, result.additionalSigners, isStopLoss ? 'magic.sl' : 'magic.tp');
-    return { txSignature: sig };
+    try {
+      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, isStopLoss ? 'magic.sl' : 'magic.tp');
+      guard.recordSigning();
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        sizeUsd: closeUsd,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+        reason: isStopLoss ? 'stop_loss' : 'take_profit',
+      });
+      return { txSignature: sig };
+    } catch (err) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   /** Place a limit order. Fills automatically when oracle hits limitPriceUsd. */
@@ -1304,22 +1471,88 @@ export class MagicTradeClient {
     const sizeUsd = collateralUsd * leverage;
     const sizeRaw = new BN(Math.floor((sizeUsd / limitPriceUsd) * 10 ** targetCustody.decimals));
 
+    // Defense-in-depth: limit orders create future positions; the same per-trade
+    // caps that gate `openPosition` must apply here so a typo can't size a
+    // resting order beyond the user's configured ceilings.
+    const guard = getSigningGuard();
+    const limit = guard.checkTradeLimits({ collateral: collateralUsd, leverage, sizeUsd, market: targetSymbol });
+    if (!limit.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        collateral: collateralUsd,
+        leverage,
+        sizeUsd,
+        walletAddress: this.walletAddress,
+        result: 'rejected',
+        reason: limit.reason,
+      });
+      throw new Error(limit.reason);
+    }
+    const rate = guard.checkRateLimit();
+    if (!rate.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'rate_limited',
+        reason: rate.reason,
+      });
+      throw new Error(rate.reason);
+    }
+
+    // Force a live oracle read so we have the chain's exponent cached for the
+    // serialization that follows. Limit orders typically run for non-crypto
+    // markets where -8 is wrong (equities/FX often use -5/-4); without this
+    // pre-warm a brand-new symbol would default to -8 and serialize garbage.
+    try { await this.fetchOraclePrice(targetSymbol, lockSymbol, side); } catch { /* fall back to -8 */ }
+
     const result = await this.sdk.placeLimitOrder(
       targetSymbol,
       lockSymbol,
       sdkSide,
       this.poolConfig,
       {
-        limitPrice: usdToOraclePrice(limitPriceUsd),
+        limitPrice: usdToOraclePriceFor(targetSymbol, limitPriceUsd),
         collateralAmount: collateralRaw,
         sizeAmount: sizeRaw,
-        takeProfitPrice: tpUsd ? usdToOraclePrice(tpUsd) : usdToOraclePrice(0),
-        stopLossPrice: slUsd ? usdToOraclePrice(slUsd) : usdToOraclePrice(0),
+        takeProfitPrice: tpUsd ? usdToOraclePriceFor(targetSymbol, tpUsd) : usdToOraclePriceFor(targetSymbol, 0),
+        stopLossPrice: slUsd ? usdToOraclePriceFor(targetSymbol, slUsd) : usdToOraclePriceFor(targetSymbol, 0),
       } as unknown as Parameters<typeof this.sdk.placeLimitOrder>[4],
       collateralToken.toUpperCase(),
     );
-    const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.placeLimit');
-    return { txSignature: sig };
+    try {
+      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.placeLimit');
+      guard.recordSigning();
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        collateral: collateralUsd,
+        leverage,
+        sizeUsd,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+      });
+      return { txSignature: sig };
+    } catch (err) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'limit_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   /** Cancel a limit order (sets limit_price and size_amount to 0 via edit). */
@@ -1339,15 +1572,42 @@ export class MagicTradeClient {
       this.poolConfig,
       {
         orderId,
-        limitPrice: usdToOraclePrice(0),
+        // All-zero "cancel sentinel" — exponent doesn't matter at value=0.
+        limitPrice: usdToOraclePriceFor(targetSymbol, 0),
         sizeAmount: new BN(0),
-        stopLossPrice: usdToOraclePrice(0),
-        takeProfitPrice: usdToOraclePrice(0),
+        stopLossPrice: usdToOraclePriceFor(targetSymbol, 0),
+        takeProfitPrice: usdToOraclePriceFor(targetSymbol, 0),
       } as unknown as Parameters<typeof this.sdk.editLimitOrder>[4],
       collateralToken.toUpperCase(),
     );
-    const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.cancelLimit');
-    return { txSignature: sig };
+    const guardCancel = getSigningGuard();
+    const rateCancel = guardCancel.checkRateLimit();
+    if (!rateCancel.allowed) throw new Error(rateCancel.reason);
+    try {
+      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.cancelLimit');
+      guardCancel.recordSigning();
+      guardCancel.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'cancel_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+      });
+      return { txSignature: sig };
+    } catch (err) {
+      guardCancel.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'cancel_order',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   /** Cancel a TP/SL trigger order by id. */
@@ -1366,8 +1626,33 @@ export class MagicTradeClient {
       orderId,
       isStopLoss,
     } as unknown as Parameters<typeof this.sdk.cancelTriggerOrder>[1]);
-    const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.cancelTrigger');
-    return { txSignature: sig };
+    const guardCancelTrig = getSigningGuard();
+    const rateCancelTrig = guardCancelTrig.checkRateLimit();
+    if (!rateCancelTrig.allowed) throw new Error(rateCancelTrig.reason);
+    try {
+      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.cancelTrigger');
+      guardCancelTrig.recordSigning();
+      guardCancelTrig.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'cancel_order',
+        market: targetSymbol,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+        reason: isStopLoss ? 'stop_loss' : 'take_profit',
+      });
+      return { txSignature: sig };
+    } catch (err) {
+      guardCancelTrig.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'cancel_order',
+        market: targetSymbol,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   /** Liquidate someone else's underwater position. Earns liquidator fee. */
@@ -1386,8 +1671,35 @@ export class MagicTradeClient {
       sdkSide,
       this.poolConfig,
     );
-    const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.liquidate');
-    return { txSignature: sig };
+    const guardLiq = getSigningGuard();
+    const rateLiq = guardLiq.checkRateLimit();
+    if (!rateLiq.allowed) throw new Error(rateLiq.reason);
+    try {
+      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.liquidate');
+      guardLiq.recordSigning();
+      guardLiq.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'liquidate',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+        reason: `target=${positionOwner.toBase58()}`,
+      });
+      return { txSignature: sig };
+    } catch (err) {
+      guardLiq.logAudit({
+        timestamp: new Date().toISOString(),
+        type: 'liquidate',
+        market: targetSymbol,
+        side,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   // ─── L1 setup (basket / UDL / delegate / deposit) ─────────────────────────
@@ -1728,8 +2040,17 @@ export class MagicTradeClient {
 
   // ─── Internals ─────────────────────────────────────────────────────────────
 
-  /** Cache the list of trusted program IDs we've already validated this session. */
-  private trustedIxHashCache = new Set<string>();
+  /**
+   * Cache the list of trusted program-id permutations we've already validated
+   * this session. Capped at 64 entries (FIFO eviction) so a long-running
+   * session that sees many novel ix-bundle compositions can't grow the cache
+   * unboundedly. Versioned against the program allowlist so a runtime
+   * `extendAllowedPrograms` (or its inverse) invalidates stale entries — a
+   * cached "trusted" hash from a prior allowlist must NOT survive an allowlist
+   * change, otherwise a since-removed program would slip past validation.
+   */
+  private trustedIxHashCache = new Map<string, number>();
+  private static readonly TRUSTED_IX_CACHE_MAX = 64;
 
   private async sendErIxs(
     ixs: TransactionInstruction[],
@@ -1740,9 +2061,17 @@ export class MagicTradeClient {
     // validated already (we built them all from the same SDK + PoolConfig),
     // skip the per-tx whitelist scan. Saves a few ms per trade.
     const ixHash = ixs.map((ix) => ix.programId.toBase58()).join(',');
-    if (!this.trustedIxHashCache.has(ixHash)) {
+    const { getAllowlistVersion } = await import('../security/validate-programs.js');
+    const allowVersion = getAllowlistVersion();
+    const cachedVersion = this.trustedIxHashCache.get(ixHash);
+    if (cachedVersion !== allowVersion) {
       validateInstructionPrograms(ixs, context);
-      this.trustedIxHashCache.add(ixHash);
+      // FIFO trim before insert.
+      if (this.trustedIxHashCache.size >= MagicTradeClient.TRUSTED_IX_CACHE_MAX) {
+        const oldest = this.trustedIxHashCache.keys().next().value;
+        if (oldest !== undefined) this.trustedIxHashCache.delete(oldest);
+      }
+      this.trustedIxHashCache.set(ixHash, allowVersion);
     }
     if (!this.verifyOwnerKeypair()) {
       throw new Error('[magic-mode] owner keypair integrity check failed — refusing to sign');
@@ -1846,10 +2175,21 @@ export class MagicTradeClient {
     this.pollErTxBackground(sig, context);
   }
 
+  /**
+   * Track every background-poll setTimeout so we can clear them in `shutdown()`.
+   * Without this, dozens of pending timers fire after the REPL has closed and
+   * write to a closed stdout. Bounded to ~256 in-flight to defend against a
+   * runaway script — additional polls become no-ops.
+   */
+  private pendingPollTimers = new Set<ReturnType<typeof setTimeout>>();
+  private static readonly MAX_PENDING_POLLS = 256;
+
   private pollErTxBackground(sig: string, context: string): void {
     const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
     if (!erConn) return;
-    setTimeout(async () => {
+    if (this.pendingPollTimers.size >= MagicTradeClient.MAX_PENDING_POLLS) return;
+    const handle = setTimeout(async () => {
+      this.pendingPollTimers.delete(handle);
       try {
         // Use getTransaction to capture program logs — getSignatureStatus
         // alone gives a noisy `err` that's often a false-positive on ER.
@@ -1865,11 +2205,13 @@ export class MagicTradeClient {
         if (tx.meta?.err && anchorMatch) {
           // Real program-level failure (not the ER's `InvalidWritableAccount`
           // false-positive). Surface the friendly mapped error to stdout so
-          // the user finds out before their next trade.
+          // the user finds out before their next trade. Wrapped in try/catch
+          // because stdout may be closed by the time this fires (post-shutdown
+          // background tick).
           const synthErr = new Error(`tx failed: ${JSON.stringify(tx.meta.err)}`);
           (synthErr as unknown as { logs: string[] }).logs = logs;
           const friendly = mapSdkError(synthErr, context);
-          process.stdout.write(`\n  ⚠ Trade ${sig.slice(0, 6)}…${sig.slice(-4)} did NOT land: ${friendly}\n`);
+          try { process.stdout.write(`\n  ⚠ Trade ${sig.slice(0, 6)}…${sig.slice(-4)} did NOT land: ${friendly}\n`); } catch { /* stdout closed */ }
           log.warn('magic-client', `[${context}] ${sig} on-chain error: ${friendly}`);
         } else if (tx.meta?.err) {
           log.debug('magic-client', `[${context}] ${sig} status err (likely ER false-positive): ${JSON.stringify(tx.meta.err)}`);
@@ -1879,7 +2221,9 @@ export class MagicTradeClient {
       } catch (err) {
         log.debug('magic-client', `[${context}] background status poll failed for ${sig}: ${(err as Error).message}`);
       }
-    }, 2000).unref?.();
+    }, 2000);
+    handle.unref?.();
+    this.pendingPollTimers.add(handle);
   }
 
   private async sendL1Ixs(
@@ -2020,10 +2364,14 @@ export class MagicTradeClient {
   /** Delegation needs an ER validator pubkey; `flashtrade.magicblock.app` exposes one. */
   private async fetchClosestValidatorKey(): Promise<PublicKey> {
     try {
+      // Bound the request: a hostile or simply-slow ER endpoint must not be
+      // able to hang `delegateBasket` / `withdraw` indefinitely. 5s is well
+      // beyond a healthy round-trip but well below user perception of "stuck".
       const res = await fetch(this.erEndpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getValidatorIdentity' }),
+        signal: AbortSignal.timeout(5_000),
       });
       const json = (await res.json()) as { result?: { identity?: string } };
       if (json.result?.identity) return new PublicKey(json.result.identity);
@@ -2139,6 +2487,25 @@ export class MagicTradeClient {
   }
 }
 
+/**
+ * Per-symbol oracle exponent cache. Populated from live oracle reads (which
+ * carry the chain's authoritative exponent) so subsequent writes (TP/SL/limit
+ * trigger prices) serialize at the SAME exponent the chain stores. Without
+ * this, a hard-coded -8 worked for crypto-USD feeds but produced a 1000×
+ * mis-scaling on non-crypto markets (equities/FX/metals at -5/-4) — a TP at
+ * $200 would fire at $0.002 (or never).
+ *
+ * Module-level so every helper that constructs an OraclePrice can consult it.
+ */
+const oracleExponentBySymbol = new Map<string, number>();
+
+/** Record an observed exponent for a symbol (call from any oracle-read path). */
+function rememberOracleExponent(symbol: string, exponent: number): void {
+  if (!Number.isFinite(exponent)) return;
+  if (exponent > 0 || exponent < -18) return; // out of any realistic range
+  oracleExponentBySymbol.set(symbol.toUpperCase(), exponent);
+}
+
 /** ContractOraclePrice → JS number (price × 10^exponent). */
 function priceToNumber(p: { price: BN; exponent: number } | undefined): number {
   if (!p) return 0;
@@ -2155,9 +2522,31 @@ function priceToNumber(p: { price: BN; exponent: number } | undefined): number {
 
 /**
  * Convert a USD price (e.g. 84.50) into the on-chain `OraclePrice` shape.
- * Default exponent matches Pyth's typical -8 for crypto USD feeds.
+ * Default exponent matches Pyth's typical -8 for crypto USD feeds — but
+ * non-crypto Pyth feeds (equities/FX/metals) commonly use -5/-4. Always
+ * prefer `usdToOraclePriceFor(symbol, usd)` over this raw helper so the
+ * exponent observed from a prior live read is reused.
  */
 function usdToOraclePrice(usd: number, exponent = -8): { price: BN; exponent: number } {
   const scaled = Math.round(usd * Math.pow(10, -exponent));
   return { price: new BN(scaled), exponent };
+}
+
+/**
+ * Convert a USD price into the on-chain OraclePrice using the exponent the
+ * chain published for `symbol` on the most recent oracle read. Falls back to
+ * -8 when no observation exists yet, but logs a warning so the caller knows
+ * a live oracle read should precede this serialization.
+ */
+function usdToOraclePriceFor(symbol: string, usd: number): { price: BN; exponent: number } {
+  const known = oracleExponentBySymbol.get(symbol.toUpperCase());
+  if (typeof known !== 'number') {
+    log.warn(
+      'magic-client',
+      `usdToOraclePriceFor(${symbol}): no observed exponent yet, defaulting to -8. ` +
+      `For non-crypto feeds this may serialize at the wrong scale. Caller should fetchOraclePrice first.`,
+    );
+    return usdToOraclePrice(usd, -8);
+  }
+  return usdToOraclePrice(usd, known);
 }

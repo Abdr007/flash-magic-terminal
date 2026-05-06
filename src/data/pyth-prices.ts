@@ -434,6 +434,13 @@ export class PythPriceService {
       const nowSec = Math.floor(Date.now() / 1_000);
       const staleSeconds = pt > 0 ? Math.max(0, nowSec - pt) : -1;
       const open = staleSeconds < 0 ? true : staleSeconds <= PythPriceService.CLOSED_THRESHOLD_S;
+      // FIFO trim: same pattern as historyCache. Cap at 500 — every market we
+      // actually trade has headroom and a runaway script can't grow this map
+      // unboundedly across the entire Pyth feed registry.
+      if (this.statusCache.size >= 500) {
+        const oldest = this.statusCache.keys().next().value;
+        if (oldest !== undefined) this.statusCache.delete(oldest);
+      }
       this.statusCache.set(ticker, { open, staleSeconds, checkedAt: Date.now() });
       return { open, staleSeconds };
     } catch {
@@ -452,7 +459,12 @@ export class PythPriceService {
         });
         if (!res.ok) throw new Error(`feed registry: ${res.status}`);
         const feeds = (await res.json()) as HermesFeed[];
-        for (const f of feeds) {
+        // Defense-in-depth bound: Hermes returns ~500 feeds today. A hostile
+        // or misbehaving Hermes response could feed an unbounded list which
+        // would balloon the registry maps; clip at a safe ceiling.
+        const MAX_FEEDS = 5000;
+        const slice = feeds.slice(0, MAX_FEEDS);
+        for (const f of slice) {
           const sym = f.attributes?.symbol;
           if (sym && f.id) {
             this.feedIdByTicker.set(sym, f.id);
@@ -464,6 +476,8 @@ export class PythPriceService {
             }
           }
         }
+        // Set initialised BEFORE the IIFE clears initPromise so a third caller
+        // arriving between the two doesn't observe initialised=false and re-fetch.
         this.initialised = true;
       } finally {
         this.initPromise = null;

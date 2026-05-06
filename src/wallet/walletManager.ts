@@ -150,6 +150,20 @@ export class WalletManager {
       throw new Error(`Wallet file too large (${fileSize} bytes). Expected a 64-byte keypair JSON (~129 bytes).`);
     }
 
+    // Defense-in-depth: enforce 0600 perms (user-only). The registry-import
+    // path (wallet-store.validateWalletPath) already does this, but the
+    // transient `wallet connect <path>` flow comes through here directly.
+    // Skipped on Windows where mode bits aren't meaningful.
+    if (process.platform !== 'win32') {
+      const mode = statSync(realPath).mode & 0o777;
+      if (mode & 0o077) {
+        throw new Error(
+          `Wallet file ${realPath} is too permissive (mode ${mode.toString(8)}). ` +
+          `Run \`chmod 600 ${realPath}\` and try again.`,
+        );
+      }
+    }
+
     let raw: string;
     try {
       raw = readFileSync(realPath, 'utf-8');
@@ -178,6 +192,15 @@ export class WalletManager {
 
     const keyBytes = Uint8Array.from(secretKey);
     secretKey.fill(0); // Zero the parsed JS array; `keyBytes` is the only reference now.
+
+    // Zero the PRIOR keypair's secret bytes before we drop the reference.
+    // Without this, a `wallet use bob` after `wallet use alice` leaves alice's
+    // private key sitting in heap memory until GC — visible in core dumps,
+    // swap, or a debugger attach. `disconnect()` already does this, but the
+    // hot-path `wallet use <name>` calls `loadFromFile` directly without it.
+    if (this.keypair) {
+      try { this.keypair.secretKey.fill(0); } catch { /* ignore */ }
+    }
 
     // CRITICAL: `Keypair.fromSecretKey` does NOT copy. Do NOT zero `keyBytes`
     // after this call — the Keypair holds a reference to it.

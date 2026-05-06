@@ -64,10 +64,26 @@ export function saveConfigField(key: keyof ConfigFileData | string, value: unkno
   writeFileSync(CONFIG_PATH, JSON.stringify(data, null, 2) + '\n', 'utf8');
 }
 
-/** Read backup RPC list from config.json. */
+/**
+ * Read backup RPC list from config.json. Each URL is run through
+ * `validateRpcUrl` before being returned — an attacker who manages to write
+ * to ~/.magic/config.json (or a future buggy `rpc add` that bypasses
+ * validation) cannot inject http://, javascript:, or credential-bearing URLs
+ * into the failover pool.
+ */
 export function loadBackupL1Rpcs(): string[] {
   const file = loadConfigFile();
-  return Array.isArray(file.backup_l1_rpc_urls) ? file.backup_l1_rpc_urls : [];
+  if (!Array.isArray(file.backup_l1_rpc_urls)) return [];
+  const safe: string[] = [];
+  for (const raw of file.backup_l1_rpc_urls) {
+    if (typeof raw !== 'string') continue;
+    try {
+      safe.push(validateRpcUrl(raw, 'backup_l1_rpc_urls'));
+    } catch {
+      // Drop invalid entries silently — the user can re-add via `rpc add`.
+    }
+  }
+  return safe;
 }
 
 // On-chain constants (verified from SDK PoolConfig.json + on-chain reads).
@@ -95,8 +111,15 @@ function resolveHome(p: string): string {
 }
 
 /**
- * Validate an RPC URL: must be HTTPS (or HTTP for localhost/devnet workflows),
- * no embedded credentials, parseable.
+ * Validate an RPC URL: must be HTTPS (or HTTP for loopback only), no embedded
+ * credentials, parseable.
+ *
+ * `.local` (mDNS) hostnames are NOT considered loopback — on a shared LAN
+ * (coffee shop, office) an attacker can advertise `helius.local` over mDNS
+ * and intercept all RPC traffic, including signed transaction submissions.
+ * Only true loopback (127.0.0.1 / localhost) gets the http:// exemption, and
+ * only when `MAGIC_ALLOW_INSECURE_RPC=1` is set explicitly so users on a
+ * dev cluster aren't surprised by the lockdown.
  */
 export function validateRpcUrl(url: string, label = 'RPC_URL'): string {
   if (!url) throw new Error(`${label} is empty`);
@@ -109,9 +132,13 @@ export function validateRpcUrl(url: string, label = 'RPC_URL'): string {
   if (parsed.username || parsed.password) {
     throw new Error(`${label} must not contain embedded credentials`);
   }
-  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname.endsWith('.local');
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
-    throw new Error(`${label} must use HTTPS (got ${parsed.protocol})`);
+  const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  const allowInsecure = process.env.MAGIC_ALLOW_INSECURE_RPC === '1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback && allowInsecure)) {
+    throw new Error(
+      `${label} must use HTTPS (got ${parsed.protocol})` +
+      (parsed.protocol === 'http:' ? ' — set MAGIC_ALLOW_INSECURE_RPC=1 for loopback dev clusters' : ''),
+    );
   }
   return parsed.toString();
 }
