@@ -1513,7 +1513,7 @@ export class MagicTerminal {
     const arg = parts.slice(2).join(' ').trim();
 
     const { getRpcManager, maskRpcUrl } = await import('../network/rpc-manager.js');
-    const { saveConfigField, validateRpcUrl } = await import('../config/index.js');
+    const { saveConfigField, validateRpcUrl, syncEnvLine } = await import('../config/index.js');
     const { shutdownMagicClients } = await import('../tools/magic-tools.js');
     const mgr = getRpcManager();
     if (!mgr) {
@@ -1574,16 +1574,25 @@ export class MagicTerminal {
         const url = validateRpcUrl(arg, 'rpc set');
         mgr.addEndpoint(url);
         const switched = mgr.switchTo(url);
-        // Persist as the new primary.
+        // Persist as the new primary in config.json.
         saveConfigField('l1_rpc_url', url);
-        // Update backup list to drop this URL if it was a backup before.
+        // Drop this URL from the backup list if it was there before.
         const { loadBackupL1Rpcs } = await import('../config/index.js');
         const backups = loadBackupL1Rpcs().filter((u) => u !== url);
         saveConfigField('backup_l1_rpc_urls', backups);
+        // Also sync ~/.magic/.env in case the user has an active (uncommented)
+        // MAGIC_L1_RPC_URL line — env takes precedence over config.json on
+        // boot, so without this the next `magic` invocation would silently
+        // revert to the .env value. syncEnvLine only edits an UNCOMMENTED
+        // line; if the user has it commented, config.json wins on its own.
+        const envSynced = syncEnvLine('MAGIC_L1_RPC_URL', url);
         // Force every cached client to be rebuilt against the new connection.
         shutdownMagicClients();
         this.config.l1RpcUrl = url;
         process.stdout.write(`  ${c.long('✔')} ${c.primary('Primary RPC')}  ${c.muted(maskRpcUrl(url))}\n`);
+        if (envSynced) {
+          process.stdout.write(`  ${c.muted('also updated MAGIC_L1_RPC_URL in ~/.magic/.env (was overriding config.json)')}\n`);
+        }
         if (!switched) process.stdout.write(`  ${c.muted('(was already active)')}\n`);
       } catch (err) {
         process.stdout.write(`  ${c.short('✖')} ${c.muted(getErrorMessage(err))}\n`);

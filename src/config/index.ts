@@ -124,10 +124,65 @@ export function userEnvFilePath(): string {
 export function userConfigPath(): string {
   return CONFIG_PATH;
 }
+
+/**
+ * Rewrite a single `KEY=value` line in ~/.magic/.env. Used by `rpc set`
+ * and friends so a stale .env line doesn't override fresh config.json
+ * persistence on the next boot. Returns true iff the file was edited.
+ *
+ *  - If KEY is present uncommented: replace the value (so it now matches).
+ *  - If KEY is present but commented out: leave it alone (config.json wins,
+ *    which is what we want).
+ *  - If KEY is absent: leave the file alone (config.json will provide it).
+ *  - If the file doesn't exist: no-op.
+ *
+ * The "leave it alone when commented" rule is critical — once a user has
+ * run \`rpc set\`, we don't want to keep adding lines to .env or surprise
+ * them by uncommenting things. The user-controlled comment state is
+ * authoritative.
+ */
+export function syncEnvLine(key: string, value: string): boolean {
+  const path = userEnvFilePath();
+  if (!existsSync(path)) return false;
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return false;
+  }
+  const lines = text.split('\n');
+  let changed = false;
+  // Match `KEY=...` at line start, NOT preceded by `#`. Allow leading
+  // whitespace before KEY (some users indent).
+  const re = new RegExp(`^(\\s*)${key.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\s*=.*$`);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*#/.test(ln)) continue; // commented — skip
+    const m = ln.match(re);
+    if (m) {
+      lines[i] = `${m[1]}${key}=${value}`;
+      changed = true;
+      break;
+    }
+  }
+  if (changed) {
+    try {
+      writeFileSync(path, lines.join('\n'), { mode: 0o600 });
+    } catch {
+      return false;
+    }
+  }
+  return changed;
+}
 export function envExampleContent(): string {
   // Hard-coded canonical content — works when the CLI is installed via npm
   // and `.env.example` is in node_modules but not necessarily reachable
   // via a relative path. Single source of truth for `magic init`.
+  //
+  // RPC URLs are intentionally COMMENTED OUT so the user-managed
+  // ~/.magic/config.json (written by \`rpc set\`) controls them. Without that
+  // ordering, \`rpc set\` silently fails to persist — env wins over config
+  // on next boot.
   return `# Flash Magic Terminal — environment configuration.
 # Lives at ~/.magic/.env (or alongside your project as .env).
 # Process env vars (set in your shell) always win; .env only fills gaps.
@@ -141,13 +196,17 @@ MAGIC_NETWORK=mainnet-beta
 MAGIC_POOL_NAME=Pool.0
 
 # MagicBlock ER router URL — handles delegated state for sub-second confirms.
-MAGIC_RPC_URL=https://flashtrade.magicblock.app/
+# Commented out so \`rpc\` subcommand persistence works. Uncomment + set to override.
+# MAGIC_RPC_URL=https://flashtrade.magicblock.app/
 
 # L1 (Solana) RPC for reads + L1-only ixs (deposit, withdraw, settle).
-# A premium RPC (Helius / QuickNode / Triton) is strongly recommended for
-# any meaningful trading frequency. \`magic rpc set <url>\` updates this and
-# persists to ~/.magic/config.json.
-MAGIC_L1_RPC_URL=https://api.mainnet-beta.solana.com
+# A premium RPC (Helius / QuickNode / Triton) is STRONGLY recommended for
+# any real trading — public api.mainnet-beta.solana.com rate-limits the
+# polling and surfaces as "block height exceeded" on every L1 op.
+# Run \`magic\` then \`rpc set https://<your-rpc>\` — it persists to
+# ~/.magic/config.json and survives restarts. Leave this line commented so
+# the rpc subcommand stays in charge.
+# MAGIC_L1_RPC_URL=https://api.mainnet-beta.solana.com
 
 # ─── Wallet ─────────────────────────────────────────────────────────────────
 # Default keypair path used in non-interactive mode. The interactive flow
