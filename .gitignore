@@ -9,6 +9,8 @@ dist/
 .env
 .env.local
 .env.*.local
+# Project-local npm auth (written by scripts/publish-gh-packages.sh)
+.npmrc
 
 # Wallet keypairs (in case anyone drops one in the project dir)
 *.keypair.json

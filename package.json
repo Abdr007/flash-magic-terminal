@@ -45,6 +45,7 @@
     "test:property": "vitest run test/property",
     "smoke:local": "scripts/smoke-local.sh",
     "smoke:local:writes": "scripts/smoke-local.sh --writes",
+    "publish:gh": "scripts/publish-gh-packages.sh",
     "format": "prettier --write src/",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
