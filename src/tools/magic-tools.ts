@@ -48,7 +48,27 @@ function explorerBase(): { tx: string; acct: string } {
 const MAGIC_ER_URL = 'https://flashtrade.magicblock.app/';
 
 /** Build a tx explorer URL. For magic mainnet, includes the ER customUrl. */
+/**
+ * Sentinels the recovery paths return when an on-chain tx landed but the
+ * SDK's polling didn't observe confirmation. They're NOT real signatures —
+ * shape-checked here so a stray downstream consumer (history, dashboard,
+ * card) can't accidentally render them as `/tx/expired-but-landed` 404s.
+ */
+const SIG_SENTINELS = new Set(['already-landed', 'expired-but-landed']);
+
+/** True iff `sig` looks like a real ed25519 signature (43-88 base58 chars). */
+function isRealSignature(sig: string | undefined | null): sig is string {
+  if (!sig) return false;
+  if (SIG_SENTINELS.has(sig)) return false;
+  return /^[1-9A-HJ-NP-Za-km-z]{43,88}$/.test(sig);
+}
+
 function solscanTx(sig: string, network: 'mainnet-beta' | 'devnet'): string {
+  // Defensive: never produce a URL for a sentinel or malformed signature.
+  // The caller is responsible for rendering an alternate string in that
+  // case; we return a stable "(no link)" placeholder so an accidental
+  // print doesn't ship a broken hyperlink.
+  if (!isRealSignature(sig)) return '(no link — recovered via chain-truth check)';
   const { tx } = explorerBase();
   if (network === 'devnet') return `${tx}/${sig}?cluster=devnet`;
   // Magic mainnet — point at the ER router so the tx resolves.
@@ -928,16 +948,37 @@ export const magicWithdraw: ToolDefinition = {
 
     const amountRaw = BigInt(Math.floor(amountHuman * 10 ** decimals));
     const result = await client.withdraw(mintPk, amountRaw);
-    // The retry path returns 'already-landed' as a sentinel when the first
-    // attempt's tx was already on-chain (Solana 'already been processed').
-    // In that case we don't have explorer URLs — render a softer success.
-    const alreadyLanded = result.requestSig === 'already-landed' || result.settleSig === 'already-landed';
-    const sigLines = alreadyLanded
-      ? [`  ${c.muted('note')}        first-attempt tx already on-chain — funds in your wallet`]
-      : [
-          `  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`,
-          `  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`,
-        ];
+    // Sentinel signatures the recovery paths use when the on-chain tx
+    // landed but the SDK's polling couldn't observe the confirmation in
+    // time. These are NOT real signatures — never render them as Solscan
+    // URLs (`/tx/expired-but-landed` would 404).
+    const SENTINELS = new Set(['already-landed', 'expired-but-landed']);
+    const isSentinel = (sig: string): boolean => SENTINELS.has(sig);
+    const reqSentinel = isSentinel(result.requestSig);
+    const settleSentinel = isSentinel(result.settleSig);
+    const recoveredFromExpiry =
+      result.requestSig === 'expired-but-landed' || result.settleSig === 'expired-but-landed';
+    const recoveredFromAlreadyProcessed =
+      result.requestSig === 'already-landed' || result.settleSig === 'already-landed';
+
+    const sigLines: string[] = [];
+    if (reqSentinel && settleSentinel) {
+      // Both legs took the recovery path. Funds moved (chain-truth verified)
+      // but we don't have a clean explorer link — say so in plain text.
+      sigLines.push(
+        `  ${c.muted('note')}        ${
+          recoveredFromExpiry
+            ? 'RPC poll timed out — chain confirms funds moved (run `magic history` for the audit-log signature)'
+            : 'first-attempt tx already on-chain — funds in your wallet'
+        }`,
+      );
+    } else {
+      // Only render explorer URLs for real signatures.
+      if (reqSentinel) sigLines.push(`  ${c.muted('Request')}     ${c.faint('(recovered via chain-truth check)')}`);
+      else sigLines.push(`  ${c.muted('Request')}     ${c.muted(solscanTx(result.requestSig, client.network))}`);
+      if (settleSentinel) sigLines.push(`  ${c.muted('Settle')}      ${c.faint('(recovered via chain-truth check)')}`);
+      else sigLines.push(`  ${c.muted('Settle')}      ${c.muted(solscanTx(result.settleSig, client.network))}`);
+    }
     return {
       success: true,
       message: [
@@ -950,7 +991,15 @@ export const magicWithdraw: ToolDefinition = {
         ...sigLines,
         '',
       ].join('\n'),
-      txSignature: alreadyLanded ? '' : result.settleSig,
+      // Don't expose sentinels through txSignature — downstream consumers
+      // (history, audit log) treat them as real sigs and break Solscan links.
+      txSignature: settleSentinel ? '' : result.settleSig,
+      data: {
+        amount: amountHuman,
+        symbol,
+        recoveredFromExpiry,
+        recoveredFromAlreadyProcessed,
+      },
     };
   },
 };

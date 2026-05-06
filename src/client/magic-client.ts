@@ -2407,11 +2407,22 @@ export class MagicTradeClient {
       if (sigMatch) {
         const sig = sigMatch[1];
         try {
-          // Wait one slot then check status. confirmed/finalized = it landed.
-          await new Promise((r) => setTimeout(r, 1500));
-          const statusResp = await this.l1Connection.getSignatureStatuses([sig], { searchTransactionHistory: true });
-          const st = statusResp.value[0];
-          if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized') && !st.err) {
+          // Tight poll loop — most "expired" txs are actually already
+          // confirmed by the time the polling loop gives up. Check
+          // immediately, then every 400 ms for up to 4 s, instead of
+          // a single 1.5 s blind wait. Cuts perceived recovery latency
+          // from ~1.5 s to <500 ms in the common case.
+          let confirmed = false;
+          for (let attempt = 0; attempt < 11 && !confirmed; attempt++) {
+            if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+            const statusResp = await this.l1Connection.getSignatureStatuses([sig], { searchTransactionHistory: true });
+            const st = statusResp.value[0];
+            if (st && !st.err && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) {
+              confirmed = true;
+              break;
+            }
+          }
+          if (confirmed) {
             log.warn('magic-client', `${context}: sig ${sig.slice(0, 8)} expired-but-confirmed; treating as success`);
             guard.recordSigning();
             guard.logAudit({
