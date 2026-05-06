@@ -27,7 +27,7 @@ import { interpretCommand, configureSymbols } from './interpreter.js';
 import { c, latencyPill, BRAND_NAME_UPPER } from './magic-theme.js';
 import { recordMagicAction } from './magic-session-stats.js';
 import { homedir } from 'os';
-import { join } from 'path';
+import { join, dirname } from 'path';
 import { stopMagicAlerts } from '../monitor/magic-alerts.js';
 import { isKilled } from '../security/kill-switch.js';
 import { bindReadline, unbindReadline } from './repl-write.js';
@@ -231,7 +231,7 @@ function nearestVerb(input: string): string | null {
   const candidates = new Set<string>([
     ...Object.keys(VERB_ALIASES),
     'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
-    'kill', 'resume',
+    'kill', 'resume', 'init', 'env',
   ]);
   let best: { verb: string; d: number } | null = null;
   for (const v of candidates) {
@@ -594,6 +594,14 @@ const HELP_GROUPS: HelpGroup[] = [
     ],
   },
   {
+    title: 'Setup',
+    entries: [
+      { cmd: 'init',                           hint: 'Bootstrap ~/.magic/.env (first run / npm install)' },
+      { cmd: 'env',                            hint: 'Show env file path + current values (masked)' },
+      { cmd: 'setup',                          hint: 'On-chain init: UDL + basket + delegate (idempotent)' },
+    ],
+  },
+  {
     title: 'RPC',
     entries: [
       { cmd: 'rpc',                            hint: 'Show active L1 RPC endpoint + latency' },
@@ -708,7 +716,7 @@ export class MagicTerminal {
         const verbs = new Set<string>([
           ...Object.keys(VERB_ALIASES),
           'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
-          'kill', 'resume',
+          'kill', 'resume', 'init', 'env',
         ]);
         const matches = Array.from(verbs)
           .filter((v) => v.startsWith(trimmed.toLowerCase()))
@@ -1005,6 +1013,19 @@ export class MagicTerminal {
 
     // Persistent kill-switch — refuses every signing path until cleared.
     // Survives process restarts (~/.magic/disabled flag file).
+    // `init` — first-run / npm-installed-user onboarding. Creates ~/.magic/
+    // with .env and config.json from a template, prints next-step hints.
+    if (lower === 'init') {
+      await this.handleInit();
+      return;
+    }
+    // `env` — show where the env file lives, what's currently set (masked),
+    // and where the config.json lives.
+    if (lower === 'env' || lower === 'env show') {
+      await this.handleEnvShow();
+      return;
+    }
+
     if (lower === 'kill' || lower.startsWith('kill ')) {
       const reason = line.slice(4).trim();
       const { killSwitchOn } = await import('../security/kill-switch.js');
@@ -1547,6 +1568,136 @@ export class MagicTerminal {
       }
       return 1;
     }
+  }
+
+  /**
+   * `magic init` — bootstrap the user-global config so an npm-installed
+   * user has an obvious place to put their RPC URL / wallet path / caps
+   * without having to grep the README for `~/.magic/.env`.
+   *
+   * Idempotent — never overwrites an existing .env. Always shows the path
+   * after running so the user can `cat ~/.magic/.env` or open the editor.
+   */
+  private async handleInit(): Promise<void> {
+    const { userEnvFilePath, userConfigPath, envExampleContent } = await import('../config/index.js');
+    const envPath = userEnvFilePath();
+    const cfgPath = userConfigPath();
+    const dir = dirname(envPath);
+    const { existsSync, mkdirSync, writeFileSync } = await import('fs');
+
+    let action: 'created' | 'exists';
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (existsSync(envPath)) {
+      action = 'exists';
+    } else {
+      writeFileSync(envPath, envExampleContent(), { mode: 0o600 });
+      action = 'created';
+    }
+
+    if (process.env.NO_DNA) {
+      this.lastFailed = false;
+      process.stdout.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'result',
+        alias: 'init',
+        success: true,
+        envPath,
+        configPath: cfgPath,
+        envFileAction: action,
+        message: action === 'created'
+          ? `Created ${envPath}. Edit it to set your RPC + wallet, then run \`magic\`.`
+          : `Env file already exists at ${envPath}.`,
+      }) + '\n');
+      return;
+    }
+
+    const lines: string[] = [];
+    lines.push('');
+    lines.push(`  ${c.teal.bold('Flash Magic Terminal')}  ${c.muted('— first-run setup')}`);
+    lines.push(c.faint('  ' + '─'.repeat(60)));
+    lines.push(`  ${c.muted('Env file   ')} ${envPath}  ${action === 'created' ? c.long('(created)') : c.muted('(already exists)')}`);
+    lines.push(`  ${c.muted('Config     ')} ${cfgPath}  ${c.muted('(written by `rpc set/add/remove`)')}`);
+    lines.push(`  ${c.muted('Wallets    ')} ${join(homedir(), '.flash', 'wallets')}/  ${c.muted('(imported by interactive flow)')}`);
+    lines.push('');
+    lines.push(`  ${c.cyan.bold('Next steps')}`);
+    lines.push(`    1. ${c.muted('Edit')} ${c.cyan(envPath)}`);
+    lines.push(`       ${c.muted('— set')} ${c.teal('MAGIC_L1_RPC_URL')} ${c.muted('to a premium RPC (Helius/QuickNode/Triton)')}`);
+    lines.push(`       ${c.muted('— set')} ${c.teal('MAX_COLLATERAL_PER_TRADE')} ${c.muted('and friends if running an agent')}`);
+    lines.push(`    2. ${c.muted('Run')} ${c.teal.bold('magic')} ${c.muted('to import a wallet (interactive)')}`);
+    lines.push(`    3. ${c.muted('Or use one-shot:')} ${c.teal('magic markets')} ${c.muted('· no wallet needed for reads after')} ${c.teal('magic init')}`);
+    lines.push('');
+    lines.push(`  ${c.muted('Tip:')} ${c.cyan('NO_DNA=1 magic markets')} ${c.muted('outputs JSON for agents (https://no-dna.org)')}`);
+    lines.push('');
+    process.stdout.write(lines.join('\n'));
+  }
+
+  /**
+   * `magic env` — print the env file path, what's set (masked), and where
+   * config.json lives. Useful when the user can't remember where their
+   * settings are or wants to verify a change took effect.
+   */
+  private async handleEnvShow(): Promise<void> {
+    const { userEnvFilePath, userConfigPath, loadBackupL1Rpcs } = await import('../config/index.js');
+    const envPath = userEnvFilePath();
+    const cfgPath = userConfigPath();
+    const { existsSync } = await import('fs');
+
+    // Mask any URL credentials and any 64+ char base58 strings (likely keys).
+    const mask = (v: string | undefined): string => {
+      if (!v) return c.faint('— unset —');
+      if (/^https?:\/\//i.test(v)) {
+        try { return new URL(v).host + new URL(v).pathname; } catch { /* fall through */ }
+      }
+      if (v.length > 64) return v.slice(0, 8) + '…' + v.slice(-4);
+      return v;
+    };
+    const tracked = [
+      'MAGIC_NETWORK', 'MAGIC_POOL_NAME', 'MAGIC_RPC_URL', 'MAGIC_L1_RPC_URL',
+      'MAGIC_WALLET_PATH', 'MAGIC_AUTO_CONFIRM', 'MAGIC_FAST_CONFIRM',
+      'MAX_COLLATERAL_PER_TRADE', 'MAX_POSITION_SIZE', 'MAX_LEVERAGE',
+      'MAX_TRADES_PER_MINUTE', 'MIN_DELAY_BETWEEN_TRADES_MS',
+      'MAGIC_LOG_LEVEL', 'MAGIC_LOG_FORMAT', 'NO_DNA',
+    ];
+    const values: Record<string, string | undefined> = {};
+    for (const k of tracked) values[k] = process.env[k];
+    const backups = loadBackupL1Rpcs();
+
+    if (process.env.NO_DNA) {
+      process.stdout.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'result',
+        alias: 'env',
+        success: true,
+        envPath,
+        envExists: existsSync(envPath),
+        configPath: cfgPath,
+        configExists: existsSync(cfgPath),
+        env: values,
+        backupRpcs: backups,
+      }) + '\n');
+      return;
+    }
+
+    const lines: string[] = [];
+    lines.push('');
+    lines.push(`  ${c.teal.bold('Environment')}  ${c.muted('— current settings')}`);
+    lines.push(c.faint('  ' + '─'.repeat(60)));
+    lines.push(`  ${c.muted('env file  ')} ${envPath}  ${existsSync(envPath) ? c.long('✓') : c.warn('(missing — run `magic init`)')}`);
+    lines.push(`  ${c.muted('config    ')} ${cfgPath}  ${existsSync(cfgPath) ? c.long('✓') : c.muted('(empty)')}`);
+    lines.push('');
+    for (const k of tracked) {
+      const v = values[k];
+      lines.push(`  ${c.muted(k.padEnd(28))} ${v ? c.primary(mask(v)) : c.faint('— unset —')}`);
+    }
+    if (backups.length > 0) {
+      lines.push('');
+      lines.push(`  ${c.muted('backup RPCs:')}`);
+      for (const b of backups) lines.push(`    ${c.primary(mask(b))}`);
+    }
+    lines.push('');
+    lines.push(`  ${c.muted('Edit:')} ${c.cyan(`$EDITOR ${envPath}`)}  ${c.muted('· `rpc set <url>` updates ' + cfgPath)}`);
+    lines.push('');
+    process.stdout.write(lines.join('\n'));
   }
 
   /** Tear down all background timers + cached clients. */

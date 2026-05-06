@@ -227,6 +227,20 @@ export async function showFirstTimeWalletSetup(
   deps: WalletFlowDeps,
   store: WalletStore,
 ): Promise<{ address: string; name: string } | null> {
+  // First-run hint: surface the env file location so npm-installed users
+  // know exactly where their persistent settings live before they import
+  // a wallet. Cheap stat — runs once per cold-start.
+  try {
+    const { userEnvFilePath } = await import('../config/index.js');
+    const { existsSync } = await import('fs');
+    const envPath = userEnvFilePath();
+    if (!existsSync(envPath)) {
+      console.log('');
+      console.log(`  ${c.muted('First time? Run')} ${c.teal.bold('magic init')} ${c.muted('to create')} ${c.cyan(envPath)}`);
+      console.log(`  ${c.muted('then edit it to set your preferred RPC + caps. (You can also do this after.)')}`);
+    }
+  } catch { /* best-effort hint; never block setup */ }
+
   for (const line of menuHeader('Welcome', 'A wallet is required to trade')) console.log(line);
   console.log(menuRow('1', 'Create a new wallet'));
   console.log(menuRow('2', 'Import a wallet file'));

@@ -75,6 +75,8 @@ ${c.cyan('FILES')}
  * `clear`, `exit`, `help`, `?` are interactive-only and not listed here.
  */
 const ONE_SHOT_VERBS = new Set<string>([
+  // Onboarding (no wallet required)
+  'init', 'env',
   // Read-only
   'portfolio', 'positions', 'status', 'inspect', 'markets', 'delegation',
   'vault', 'account', 'acc', 'price', 'orders', 'history', 'trades',
@@ -242,26 +244,32 @@ async function runOneShot(args: string[]): Promise<void> {
   const walletManager = new WalletManager(rpcManager.connection);
   rpcManager.setConnectionChangeCallback((conn) => walletManager.setConnection(conn));
 
-  // Resolve a wallet without prompting — registry default → MAGIC_WALLET_PATH → fail.
-  const { WalletStore } = await import('./wallet/wallet-store.js');
-  const store = new WalletStore();
-  const defaultName = store.getDefault();
-  let walletPath: string | null = null;
-  if (defaultName) {
-    try { walletPath = store.getWalletPath(defaultName); }
-    catch { /* fall through to env */ }
-  }
-  if (!walletPath && config!.walletPath) walletPath = config!.walletPath;
-  if (!walletPath) {
-    fail(
-      'NO_WALLET',
-      'No default wallet. Set one with `magic` (interactive) or set MAGIC_WALLET_PATH=/abs/path/to/keypair.json.',
-    );
-  }
-  try {
-    walletManager.loadFromFile(walletPath!);
-  } catch (err) {
-    fail('WALLET_LOAD', err instanceof Error ? err.message : String(err));
+  // `init` and `env` are wallet-less — they're onboarding helpers. Don't
+  // try to load a keypair so npm-installed users can run them on a fresh
+  // machine without any prior setup.
+  const verb = args[0]?.toLowerCase();
+  const needsWallet = verb !== 'init' && verb !== 'env';
+  if (needsWallet) {
+    const { WalletStore } = await import('./wallet/wallet-store.js');
+    const store = new WalletStore();
+    const defaultName = store.getDefault();
+    let walletPath: string | null = null;
+    if (defaultName) {
+      try { walletPath = store.getWalletPath(defaultName); }
+      catch { /* fall through to env */ }
+    }
+    if (!walletPath && config!.walletPath) walletPath = config!.walletPath;
+    if (!walletPath) {
+      fail(
+        'NO_WALLET',
+        'No default wallet. Run `magic` (interactive) to import one, or set MAGIC_WALLET_PATH=/abs/path/to/keypair.json.',
+      );
+    }
+    try {
+      walletManager.loadFromFile(walletPath!);
+    } catch (err) {
+      fail('WALLET_LOAD', err instanceof Error ? err.message : String(err));
+    }
   }
 
   // Install fatal handlers for one-shot — emit JSON to stderr, zero key, exit 1.

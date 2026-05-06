@@ -97,10 +97,92 @@ export const DEFAULT_L1_RPC_MAINNET = 'https://api.mainnet-beta.solana.com';
 export const DEFAULT_L1_RPC_DEVNET = 'https://api.devnet.solana.com';
 
 let _dotenvLoaded = false;
+/**
+ * Resolve and apply env files in precedence order:
+ *   1. `./.env` (project-local, highest priority — `dotenv` default)
+ *   2. `~/.magic/.env` (user-global fallback so npm-installed users have a
+ *      stable home for their config without needing a project dir)
+ *   3. `~/.magic/config.json` is loaded separately by `loadConfigFile()`.
+ *
+ * Process env vars set by the shell ALWAYS win — both files only set keys
+ * that aren't already in `process.env` (dotenv's default behavior).
+ */
 function loadEnvOnce(): void {
   if (_dotenvLoaded) return;
+  // Project-local first (closest to where the user is).
   loadDotenv();
+  // User-global fallback.
+  const userEnv = resolve(homedir(), '.magic', '.env');
+  if (existsSync(userEnv)) loadDotenv({ path: userEnv });
   _dotenvLoaded = true;
+}
+
+/** Public path getters so the CLI's `env` / `init` commands can show locations. */
+export function userEnvFilePath(): string {
+  return resolve(homedir(), '.magic', '.env');
+}
+export function userConfigPath(): string {
+  return CONFIG_PATH;
+}
+export function envExampleContent(): string {
+  // Hard-coded canonical content — works when the CLI is installed via npm
+  // and `.env.example` is in node_modules but not necessarily reachable
+  // via a relative path. Single source of truth for `magic init`.
+  return `# Flash Magic Terminal — environment configuration.
+# Lives at ~/.magic/.env (or alongside your project as .env).
+# Process env vars (set in your shell) always win; .env only fills gaps.
+# Per-field overrides also live in ~/.magic/config.json (managed by \`rpc set\` etc.)
+
+# ─── Network ─────────────────────────────────────────────────────────────────
+# mainnet-beta or devnet
+MAGIC_NETWORK=mainnet-beta
+
+# Pool name. Pool.0 on mainnet, Pool.1 on devnet.
+MAGIC_POOL_NAME=Pool.0
+
+# MagicBlock ER router URL — handles delegated state for sub-second confirms.
+MAGIC_RPC_URL=https://flashtrade.magicblock.app/
+
+# L1 (Solana) RPC for reads + L1-only ixs (deposit, withdraw, settle).
+# A premium RPC (Helius / QuickNode / Triton) is strongly recommended for
+# any meaningful trading frequency. \`magic rpc set <url>\` updates this and
+# persists to ~/.magic/config.json.
+MAGIC_L1_RPC_URL=https://api.mainnet-beta.solana.com
+
+# ─── Wallet ─────────────────────────────────────────────────────────────────
+# Default keypair path used in non-interactive mode. The interactive flow
+# imports wallets into ~/.flash/wallets and remembers a default — see the
+# REPL's \`wallet\` subcommands.
+MAGIC_WALLET_PATH=~/.config/solana/id.json
+
+# ─── Trading guards (defense-in-depth caps) ─────────────────────────────────
+# Hard caps. 0 = unlimited. Recommended: set non-zero for agent-driven setups.
+MAX_COLLATERAL_PER_TRADE=0
+MAX_POSITION_SIZE=0
+MAX_LEVERAGE=0
+MAX_TRADES_PER_MINUTE=10
+MIN_DELAY_BETWEEN_TRADES_MS=1000
+
+# ─── Confirmation ───────────────────────────────────────────────────────────
+# When true (default), trades sign immediately. When false, the REPL prompts
+# y/N before signing. Agent mode (NO_DNA=1) refuses signing if this is false.
+MAGIC_AUTO_CONFIRM=true
+
+# Return ER ix signatures on submit instead of waiting for confirm. Default true.
+MAGIC_FAST_CONFIRM=true
+
+# ─── Logs ───────────────────────────────────────────────────────────────────
+# debug | info | warn | error
+MAGIC_LOG_LEVEL=info
+# text | json
+MAGIC_LOG_FORMAT=text
+
+# ─── Agent mode ─────────────────────────────────────────────────────────────
+# NO_DNA=1 enables agent mode (https://no-dna.org): JSON output, no prompts,
+# no ASCII art, debug verbosity, errors to stderr. Set in your shell when
+# driving the CLI from an LLM agent or CI runner.
+# NO_DNA=1
+`;
 }
 
 function resolveHome(p: string): string {
@@ -152,7 +234,16 @@ export function loadConfig(): MagicConfig {
     : 'mainnet-beta') as MagicConfig['network'];
 
   const isMainnet = network === 'mainnet-beta';
-  const poolName = safeEnvString('MAGIC_POOL_NAME', file.pool_name ?? (isMainnet ? MAGIC_POOL_NAME_MAINNET : MAGIC_POOL_NAME_DEVNET));
+  const defaultPool = isMainnet ? MAGIC_POOL_NAME_MAINNET : MAGIC_POOL_NAME_DEVNET;
+  const wrongPool = isMainnet ? MAGIC_POOL_NAME_DEVNET : MAGIC_POOL_NAME_MAINNET;
+  const requestedPool = safeEnvString('MAGIC_POOL_NAME', file.pool_name ?? defaultPool);
+  // UX guard: a stale .env where MAGIC_POOL_NAME is the OPPOSITE network's
+  // pool will fail with a cryptic "Pool not found" message. Detect the
+  // mismatch and silently snap to the correct default for the current
+  // network. The user can still set a custom pool by using the right one
+  // (Pool.0 on mainnet / Pool.1 on devnet) — we only override the obvious
+  // wrong-pair case.
+  const poolName = requestedPool === wrongPool ? defaultPool : requestedPool;
 
   const erRpcUrl = validateRpcUrl(
     safeEnvString('MAGIC_RPC_URL', file.er_rpc_url ?? (isMainnet ? MAGIC_ROUTER_URL_MAINNET : MAGIC_ROUTER_URL_DEVNET)),
