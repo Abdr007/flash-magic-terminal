@@ -31,6 +31,7 @@ import { join, dirname } from 'path';
 import { stopMagicAlerts } from '../monitor/magic-alerts.js';
 import { isKilled } from '../security/kill-switch.js';
 import { bindReadline, unbindReadline } from './repl-write.js';
+import { VERSION } from '../utils/version.js';
 import { withSpinner } from './spinner.js';
 
 // ─── Symbol resolution from PoolConfig ────────────────────────────────────────
@@ -2136,7 +2137,7 @@ export class MagicTerminal {
     }
 
     const env = buildEnvFingerprint({
-      version: '0.3.3',
+      version: VERSION,
       network: this.config.network,
       pool: this.config.poolName,
       l1RpcUrl: this.config.l1RpcUrl,
