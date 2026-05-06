@@ -95,6 +95,16 @@ export class RpcManager {
 
   getEndpoints(): readonly RpcEndpoint[] { return this.endpoints; }
   getEndpointLatency(url: string): number { return this.latencyByUrl.get(url) ?? -1; }
+  /** Last-observed slot for an endpoint (-1 if never probed). */
+  getEndpointSlot(url: string): number { return this.slotByUrl.get(url) ?? -1; }
+  /** How far behind the best-known peer this endpoint is. 0 if unknown / equal. */
+  getSlotLag(url: string): number {
+    const own = this.slotByUrl.get(url);
+    if (own === undefined) return 0;
+    let best = own;
+    for (const s of this.slotByUrl.values()) if (s > best) best = s;
+    return Math.max(0, best - own);
+  }
 
   setConnectionChangeCallback(cb: ConnectionChangeCallback): void { this.onChange = cb; }
 

@@ -55,6 +55,8 @@ import { getSigningGuard, type SigningAuditEntry } from '../security/signing-gua
 import { assertNotKilled } from '../security/kill-switch.js';
 import { getLogger } from '../utils/logger.js';
 import { getErrorMessage } from '../utils/retry.js';
+import { ReadCache } from '../utils/read-cache.js';
+import { getPoolConfig } from '../utils/pool-cache.js';
 import { mapSdkError } from './sdk-errors.js';
 
 const log = getLogger();
@@ -170,6 +172,13 @@ export class MagicTradeClient {
    * simulate (~100ms) on follow-up trades for the same symbol.
    */
   private oracleCache = new Map<string, { price: number; fetchedAt: number }>();
+  /**
+   * TTL cache for read-heavy methods (portfolio, market data, balances).
+   * 1.5s TTL coalesces back-to-back commands without showing meaningful
+   * staleness at trade-decision time. Write paths bust('portfolio:') etc.
+   * to keep the next read fresh.
+   */
+  public readonly reads = new ReadCache<unknown>({ ttlMs: 1500, maxEntries: 256 });
   private oracleWatchSet = new Set<string>();
   private oracleTimer: ReturnType<typeof setInterval> | null = null;
   private static readonly ORACLE_REFRESH_MS = 1000;
@@ -193,7 +202,10 @@ export class MagicTradeClient {
     // the same Node global agent, so this benefits ER sends too.
     const cluster: Cluster = opts.network === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
     try {
-      this.poolConfig = PoolConfig.fromIdsByName(opts.poolName, cluster);
+      // getPoolConfig caches the parsed PoolConfig per (poolName, cluster) so
+      // repeated client construction (wallet switches, prewarm, doctor) only
+      // pays the ~10ms parse cost once per process lifetime.
+      this.poolConfig = getPoolConfig(opts.poolName, cluster);
     } catch (err) {
       throw new Error(
         `[magic-mode] Pool '${opts.poolName}' not found in @flash_trade/magic-trade-client PoolConfig for cluster '${cluster}'. ` +
@@ -338,6 +350,10 @@ export class MagicTradeClient {
   }
 
   async getPortfolio(): Promise<Portfolio> {
+    return this.reads.get(`portfolio:${this.walletAddress}`, () => this.getPortfolioUncached()) as Promise<Portfolio>;
+  }
+
+  private async getPortfolioUncached(): Promise<Portfolio> {
     const owner = this.wallet.publicKey;
 
     // Basket lives on ER (live state); UDL on L1 (where deposits are written).
@@ -386,7 +402,11 @@ export class MagicTradeClient {
 
   async getMarketData(market?: string): Promise<MarketData[]> {
     const filter = market ? market.toUpperCase() : null;
+    return this.reads.get(`markets:${this.network}:${this.poolConfig.poolName}:${filter ?? '*'}`,
+      () => this.getMarketDataUncached(filter)) as Promise<MarketData[]>;
+  }
 
+  private async getMarketDataUncached(filter: string | null): Promise<MarketData[]> {
     // Pull all custody accounts in one batch — gives us OI per custody.
     const custodyAccts = await this.sdk.accounts.fetchAllCustodies(this.poolConfig.poolId).catch(() => []);
     const oiByCustody = new Map<string, { long: number; short: number }>();
@@ -1827,6 +1847,10 @@ export class MagicTradeClient {
    *   available = deposits − debits + pendingCredits
    */
   async getAvailableBalances(): Promise<Map<string, { available: number; deposits: number; debits: number; pendingCredits: number; decimals: number }>> {
+    return this.reads.get(`vault:${this.walletAddress}`, () => this.getAvailableBalancesUncached()) as Promise<Map<string, { available: number; deposits: number; debits: number; pendingCredits: number; decimals: number }>>;
+  }
+
+  private async getAvailableBalancesUncached(): Promise<Map<string, { available: number; deposits: number; debits: number; pendingCredits: number; decimals: number }>> {
     const owner = this.wallet.publicKey;
     // Read basket from ER (it's where openPosition checks state); UDL stays on L1.
     const [basket, udl] = await Promise.all([
@@ -2118,6 +2142,11 @@ export class MagicTradeClient {
       try {
         const sig = await this.sdk.sendErTransaction(ixs, signers, { skipConfirm: true });
         this.pollErTxBackground(sig, context);
+        // Bust read caches so the next `portfolio` / `vault` sees fresh state.
+        // Cheaper than per-tool plumbing — every signed ER write goes through here.
+        this.reads.bust('portfolio:');
+        this.reads.bust('vault:');
+        this.reads.bust('markets:');
         return sig;
       } catch (err) {
         if (!isRetryable(err)) throw err;
@@ -2125,6 +2154,9 @@ export class MagicTradeClient {
         this.blockhashCache = null;
         const sig = await this.sdk.sendErTransaction(ixs, signers, { skipConfirm: true });
         this.pollErTxBackground(sig, context);
+        this.reads.bust('portfolio:');
+        this.reads.bust('vault:');
+        this.reads.bust('markets:');
         return sig;
       }
     }
@@ -2134,6 +2166,9 @@ export class MagicTradeClient {
         pollTimeoutMs: 10_000,
         pollIntervalMs: 500,
       });
+      this.reads.bust('portfolio:');
+      this.reads.bust('vault:');
+      this.reads.bust('markets:');
       return result.signature;
     } catch (err) {
       if (!isRetryable(err)) throw err;
@@ -2142,6 +2177,9 @@ export class MagicTradeClient {
         pollTimeoutMs: 10_000,
         pollIntervalMs: 500,
       });
+      this.reads.bust('portfolio:');
+      this.reads.bust('vault:');
+      this.reads.bust('markets:');
       return result.signature;
     }
   }
@@ -2258,6 +2296,10 @@ export class MagicTradeClient {
         txSignature: sig,
         reason: context,
       });
+      // L1 ops (deposit / withdraw / settle) change vault state; bust caches
+      // so the next read reflects the new on-chain truth.
+      this.reads.bust('portfolio:');
+      this.reads.bust('vault:');
       return sig;
     } catch (err) {
       guard.logAudit({

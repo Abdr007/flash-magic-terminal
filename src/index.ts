@@ -27,39 +27,69 @@ import { renderHero } from './cli/banner.js';
 const VERSION = '0.1.0';
 
 function printHelp(): void {
-  process.stdout.write(`${c.teal.bold('flash-magic-terminal')} ${c.muted(`v${VERSION}`)}
-
-  ${c.muted('Sub-second perpetuals on MagicBlock ER. Single-mode CLI.')}
+  process.stdout.write(`${c.teal.bold('flash-magic-terminal')} ${c.muted(`v${VERSION}`)} ${c.muted('— sub-second perpetuals on MagicBlock ER')}
 
 ${c.cyan('USAGE')}
-  magic                          launch the interactive terminal
-  magic --help                   show this help
-  magic --version                print version
+  ${c.teal.bold('magic')}                          launch the interactive REPL
+  ${c.teal.bold('magic <verb> [args]')}            run one command and exit (one-shot)
+  ${c.teal.bold('magic --help')}                   show this help
+  ${c.teal.bold('magic --version')}                print version
+
+${c.cyan('FIRST RUN')}
+  ${c.teal('magic init')}                     bootstrap ~/.magic/.env (no wallet needed)
+  ${c.teal('magic env')}                      show env-file path + current values (masked)
+  ${c.teal('magic doctor')}                   full health probe — RPC, ER, oracle, wallet, SDK
+
+${c.cyan('TRADING (one-shot examples)')}
+  ${c.teal('magic markets')}                  list every tradable market
+  ${c.teal('magic price SOL')}                live oracle price
+  ${c.teal('magic portfolio')}                positions, PnL, vault balance
+  ${c.teal('magic open SOL long 5 2')}        open 2x long, 5 USDC collateral
+  ${c.teal('magic close SOL long')}           close a position
+  ${c.teal('magic deposit USDC 50')}          fund the basket
+
+${c.cyan('AGENT MODE  (https://no-dna.org)')}
+  ${c.teal('NO_DNA=1 magic markets')}         JSON output to stdout, errors to stderr
+  ${c.teal('NO_DNA=1 magic portfolio')}       no banner, no prompts, debug-verbose
+  ${c.muted('SDK:')}  ${c.teal("import { createMagicSession } from 'flash-magic-terminal/sdk'")}
+  ${c.muted('Skill:')} ${c.faint('SKILL.md (Claude Code / Cursor)')}
+
+${c.cyan('SAFETY')}
+  ${c.teal('magic kill [reason]')}            persistent kill switch — refuse signing across restarts
+  ${c.teal('magic resume')}                   re-enable signing
 
 ${c.cyan('ENVIRONMENT')}
-  MAGIC_NETWORK                  mainnet-beta (default) | devnet
-  MAGIC_POOL_NAME                Pool.0 (mainnet) / Pool.1 (devnet)
-  MAGIC_RPC_URL                  ER router URL (default: flashtrade.magicblock.app)
-  MAGIC_L1_RPC_URL               L1 RPC for reads + L1 ixs
-  MAGIC_PROGRAM_ID               override the FMT program ID (rare)
-  MAGIC_WALLET_PATH              keypair JSON path (default: ~/.config/solana/id.json)
-  MAGIC_AUTO_CONFIRM             skip Y/N preview before signing (default: true)
-  MAGIC_FAST_CONFIRM             ER ixs return on submit (default: true)
-  COMPUTE_UNIT_PRICE             microlamports for L1 priority fee (default: 50000)
-  MAX_COLLATERAL_PER_TRADE       hard cap, $0 = unlimited
-  MAX_POSITION_SIZE              hard cap, $0 = unlimited
-  MAX_LEVERAGE                   hard cap, 0 = market default
-  MAX_TRADES_PER_MINUTE          rate limit (default: 10)
-  MIN_DELAY_BETWEEN_TRADES_MS    min spacing between signs (default: 1000)
-  MAGIC_LOG_LEVEL                debug | info | warn | error
-  MAGIC_LOG_FORMAT               text | json
-  NO_DNA                         agent mode (https://no-dna.org) — emit JSON,
-                                 skip ASCII art, never prompt, debug-verbose
+  ${c.muted('Network')}
+    MAGIC_NETWORK                ${c.faint('mainnet-beta')} (default) | ${c.faint('devnet')}
+    MAGIC_POOL_NAME              ${c.faint('Pool.0')} (mainnet) / ${c.faint('Pool.1')} (devnet)
+    MAGIC_RPC_URL                ER router URL
+    MAGIC_L1_RPC_URL             L1 RPC ${c.muted('(use Helius/QuickNode for production)')}
+    MAGIC_ALLOW_INSECURE_RPC     ${c.faint('=1')} to allow http://localhost (dev only)
+  ${c.muted('Wallet')}
+    MAGIC_WALLET_PATH            keypair JSON path ${c.muted('(default: ~/.config/solana/id.json)')}
+  ${c.muted('Trading')}
+    MAGIC_AUTO_CONFIRM           ${c.faint('true')} (default) — skip Y/N preview before signing
+    MAGIC_FAST_CONFIRM           ${c.faint('true')} (default) — ER ixs return on submit
+    COMPUTE_UNIT_PRICE           microlamports for L1 priority fee ${c.muted('(default: 50000)')}
+  ${c.muted('Caps  (0 = unlimited; recommended for agents)')}
+    MAX_COLLATERAL_PER_TRADE     hard cap on collateral per trade
+    MAX_POSITION_SIZE            hard cap on size
+    MAX_LEVERAGE                 hard cap on leverage
+    MAX_TRADES_PER_MINUTE        rate limit ${c.muted('(default: 10)')}
+    MIN_DELAY_BETWEEN_TRADES_MS  min spacing between signs ${c.muted('(default: 1000)')}
+  ${c.muted('Logs / Agent')}
+    MAGIC_LOG_LEVEL              ${c.faint('debug | info | warn | error')}
+    MAGIC_LOG_FORMAT             ${c.faint('text | json')}
+    NO_DNA                       ${c.faint('=1')} — agent mode: JSON, no prompts, no ASCII
 
 ${c.cyan('FILES')}
-  ~/.magic/magic.log             rotating debug log (10 MB)
-  ~/.magic/signing-audit.log     append-only signing audit
-  ~/.magic/magic-history.log     trade journal (json lines)
+  ${c.faint('~/.magic/.env')}                  user-global env (created by ${c.cyan('magic init')})
+  ${c.faint('~/.magic/config.json')}           rpc + persisted config (managed by ${c.cyan('rpc set/add/remove')})
+  ${c.faint('~/.magic/magic.log')}             rotating debug log (10 MB)
+  ${c.faint('~/.magic/signing-audit.log')}     append-only signing audit
+  ${c.faint('~/.magic/magic-history.jsonl')}   trade journal
+
+${c.muted('Inside the REPL, type')} ${c.teal.bold('help')} ${c.muted('for the full command reference.')}
 
 `);
 }
@@ -82,6 +112,8 @@ const ONE_SHOT_VERBS = new Set<string>([
   'vault', 'account', 'acc', 'price', 'orders', 'history', 'trades',
   'journal', 'dashboard', 'alerts', 'er-health', 'er', 'health', 'verify',
   'withdraw-status', 'faucet',
+  // Diagnostics
+  'doctor', 'diag', 'diagnose', 'check', 'perf', 'performance',
   // Trading (NO_DNA users must set MAGIC_AUTO_CONFIRM=true to allow these)
   'open', 'o', 'close', 'reverse', 'increase', 'partial-close', 'partial',
   'add-collateral', 'add', 'remove-collateral', 'remove',
@@ -177,6 +209,12 @@ async function main(): Promise<void> {
 
   process.on('uncaughtException', (err) => {
     logger.error('fatal', 'uncaughtException', { error: err.message, stack: err.stack });
+    // EPIPE on stdout/stderr — caller closed the pipe (e.g. `magic | head`).
+    // Don't render anything (writes will fail again); just exit cleanly.
+    if ((err as NodeJS.ErrnoException).code === 'EPIPE') {
+      try { walletManager.disconnect(); } catch { /* ignore */ }
+      process.exit(0);
+    }
     process.stdout.write(`${chalk.red('fatal: ')}${err.message}\n`);
     // Best-effort: zero the secret-key buffer before crashing so a core dump
     // or post-mortem doesn't surface live key material.
@@ -186,12 +224,31 @@ async function main(): Promise<void> {
   process.on('unhandledRejection', (reason) => {
     const msg = reason instanceof Error ? reason.message : String(reason);
     logger.error('fatal', 'unhandledRejection', { error: msg });
+    // CRITICAL: do NOT exit on unhandled rejection. The REPL must keep running
+    // even if a stray async fails — losing the session because of one bad
+    // background poll is worse than a stale piece of state.
+  });
+  // Node deprecation / experimental warnings can land on stderr at random
+  // moments and corrupt agent JSON streams. Route them through the structured
+  // logger instead. User can still tail ~/.magic/magic.log to see them.
+  process.on('warning', (warning) => {
+    logger.debug('node-warning', warning.message, { name: warning.name });
   });
   // SIGPIPE: when piped output's reader closes early (e.g. `magic | head`),
   // node would raise EPIPE on the next stdout.write. Ignore it and exit cleanly.
   process.on('SIGPIPE', () => {
     try { walletManager.disconnect(); } catch { /* ignore */ }
     process.exit(0);
+  });
+  // SIGTERM: clean shutdown so in-flight trades flush their audit log entries
+  // before the process dies. Respect the shutdown sequence (rl close → alerts
+  // off → reconciler off → wallet zero) instead of a hard kill.
+  process.on('SIGTERM', () => {
+    void (async () => {
+      try { await terminal.shutdown(); } catch { /* best-effort */ }
+      try { walletManager.disconnect(); } catch { /* ignore */ }
+      process.exit(0);
+    })();
   });
 
   await terminal.start();
@@ -274,15 +331,23 @@ async function runOneShot(args: string[]): Promise<void> {
 
   // Install fatal handlers for one-shot — emit JSON to stderr, zero key, exit 1.
   process.on('uncaughtException', (err) => {
+    // EPIPE — caller closed the read end. Exit silently (any further write
+    // would just throw EPIPE again and recurse).
+    if ((err as NodeJS.ErrnoException).code === 'EPIPE') {
+      try { walletManager.disconnect(); } catch { /* ignore */ }
+      process.exit(0);
+    }
     if (isAgent) {
-      process.stderr.write(JSON.stringify({
-        ts: new Date().toISOString(),
-        kind: 'fatal',
-        message: err.message,
-        stack: err.stack,
-      }) + '\n');
+      try {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'fatal',
+          message: err.message,
+          stack: err.stack,
+        }) + '\n');
+      } catch { /* stderr closed too */ }
     } else {
-      process.stderr.write(`${chalk.red('fatal: ')}${err.message}\n`);
+      try { process.stderr.write(`${chalk.red('fatal: ')}${err.message}\n`); } catch { /* ignore */ }
     }
     try { walletManager.disconnect(); } catch { /* ignore */ }
     process.exit(1);
@@ -290,13 +355,17 @@ async function runOneShot(args: string[]): Promise<void> {
   process.on('unhandledRejection', (reason) => {
     const msg = reason instanceof Error ? reason.message : String(reason);
     if (isAgent) {
-      process.stderr.write(JSON.stringify({
-        ts: new Date().toISOString(),
-        kind: 'unhandled-rejection',
-        message: msg,
-      }) + '\n');
+      try {
+        process.stderr.write(JSON.stringify({
+          ts: new Date().toISOString(),
+          kind: 'unhandled-rejection',
+          message: msg,
+        }) + '\n');
+      } catch { /* stderr closed */ }
     }
   });
+  // Suppress Node deprecation warnings on stderr — they corrupt agent JSON.
+  process.on('warning', () => { /* swallowed; visible in ~/.magic/magic.log if logger up */ });
   process.on('SIGPIPE', () => {
     try { walletManager.disconnect(); } catch { /* ignore */ }
     process.exit(0);

@@ -13,7 +13,7 @@
 import { createInterface, Interface } from 'readline';
 import chalk from 'chalk';
 import { Connection, PublicKey } from '@solana/web3.js';
-import { PoolConfig as MagicSDK_PoolConfig } from '@flash_trade/magic-trade-client';
+import { getPoolConfig } from '../utils/pool-cache.js';
 
 import type { MagicConfig, ToolContext, ToolResult } from '../types/index.js';
 import { ToolEngine, getEngine } from '../tools/engine.js';
@@ -31,6 +31,7 @@ import { join, dirname } from 'path';
 import { stopMagicAlerts } from '../monitor/magic-alerts.js';
 import { isKilled } from '../security/kill-switch.js';
 import { bindReadline, unbindReadline } from './repl-write.js';
+import { withSpinner } from './spinner.js';
 
 // ─── Symbol resolution from PoolConfig ────────────────────────────────────────
 
@@ -43,7 +44,7 @@ function getMagicSymbolSet(network: string, pool: string): { symbols: Set<string
   const aliases = new Map<string, string>();
   try {
     const cluster = network === 'devnet' ? 'devnet' : 'mainnet-beta';
-    const p = MagicSDK_PoolConfig.fromIdsByName(pool, cluster);
+    const p = getPoolConfig(pool, cluster);
     for (const cu of p.custodies) symbols.add(cu.symbol.toUpperCase());
   } catch {
     /* best-effort — empty set falls through to side-first parser failure */
@@ -198,11 +199,56 @@ const VERB_ALIASES: Record<string, string> = {
   alerts: 'alerts',
   'er-health': 'er-health', er: 'er-health', health: 'er-health',
   verify: 'verify',
+  doctor: 'doctor', diag: 'doctor', diagnose: 'doctor', check: 'doctor',
+  perf: 'perf', performance: 'perf',
 };
 
 interface ParsedCommand {
   alias: string;
   params: Record<string, unknown>;
+}
+
+/**
+ * Per-verb spinner label. The default is just "submitting…" but slow,
+ * recognisable verbs deserve a more specific message so the user knows
+ * what they're waiting on.
+ */
+function spinnerLabelFor(alias: string): string {
+  switch (alias) {
+    case 'open':                return 'opening position…';
+    case 'close':               return 'closing position…';
+    case 'reverse':             return 'reversing position…';
+    case 'increase':            return 'increasing position…';
+    case 'partial-close':       return 'partially closing…';
+    case 'add-collateral':      return 'adding collateral…';
+    case 'remove-collateral':   return 'removing collateral…';
+    case 'place-limit':         return 'placing limit order…';
+    case 'cancel-limit':        return 'cancelling limit…';
+    case 'trigger-order':       return 'placing TP/SL…';
+    case 'set-triggers':        return 'attaching TP + SL…';
+    case 'cancel-trigger':      return 'cancelling trigger…';
+    case 'cancel':              return 'cancelling order(s)…';
+    case 'liquidate':           return 'liquidating…';
+    case 'close-all':           return 'closing all positions…';
+    case 'deposit':             return 'depositing to vault…';
+    case 'withdraw':            return 'withdrawing from vault…';
+    case 'withdraw-watch':      return 'watching withdrawal…';
+    case 'settle':              return 'settling custodies…';
+    case 'setup':               return 'initializing on-chain accounts…';
+    case 'portfolio':           return 'fetching portfolio…';
+    case 'positions':           return 'fetching positions…';
+    case 'vault':               return 'reading vault…';
+    case 'account':             return 'reading account…';
+    case 'markets':             return 'loading markets…';
+    case 'price':               return 'fetching oracle price…';
+    case 'orders':              return 'reading orders…';
+    case 'dashboard':           return 'composing dashboard…';
+    case 'history':             return 'reading history…';
+    case 'inspect':             return 'inspecting protocol…';
+    case 'verify':              return 'verifying parity…';
+    case 'doctor':              return 'running diagnostics…';
+    default:                    return 'working…';
+  }
 }
 
 /**
@@ -599,6 +645,9 @@ const HELP_GROUPS: HelpGroup[] = [
       { cmd: 'init',                           hint: 'Bootstrap ~/.magic/.env (first run / npm install)' },
       { cmd: 'env',                            hint: 'Show env file path + current values (masked)' },
       { cmd: 'setup',                          hint: 'On-chain init: UDL + basket + delegate (idempotent)' },
+      { cmd: 'doctor',                         hint: 'Full health probe — RPC, ER, oracle, wallet, SDK, disk' },
+      { cmd: 'perf',                           hint: 'Read-cache hit rate + RPC latency telemetry' },
+      { cmd: 'kill / resume',                  hint: 'Persistent kill switch — refuse / re-allow signing' },
     ],
   },
   {
@@ -652,28 +701,73 @@ const HELP_GROUPS: HelpGroup[] = [
   },
 ];
 
+/**
+ * Cap a value for ANSI-aware padding. We compute the visible width of the
+ * command (which contains no ANSI in HELP_GROUPS today, but defensive).
+ */
+function helpVisibleLen(s: string): number {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/\x1b\[[0-9;]*m/g, '').length;
+}
+function helpPad(s: string, target: number): string {
+  const need = target - helpVisibleLen(s);
+  return need > 0 ? s + ' '.repeat(need) : s;
+}
+
 function renderHelp(_engine: ToolEngine): string {
+  const cols = process.stdout.columns ?? 80;
+  const ruleW = Math.max(40, Math.min(74, cols - 2));
+  const heavy = '━'.repeat(ruleW);
+  const light = '─'.repeat(ruleW);
+
   const lines: string[] = [];
+
+  // ─── Header — brand bar + tagline ───────────────────────────────────────
   lines.push('');
-  lines.push(`  ${c.teal.bold(BRAND_NAME_UPPER)}  ${c.muted('— Command Reference')}`);
-  lines.push(`  ${c.faint('━'.repeat(72))}`);
+  lines.push(`  ${c.faint(heavy)}`);
+  lines.push(`  ${c.teal.bold(BRAND_NAME_UPPER)}   ${c.muted('Sub-second perpetuals on MagicBlock ER')}`);
+  lines.push(`  ${c.faint(heavy)}`);
   lines.push('');
 
+  // ─── Quick start lane — single most useful line in the file ────────────
+  lines.push(`  ${c.cyan.bold('QUICK START')}`);
+  lines.push(`     ${c.muted('1.')} ${c.teal.bold('init')}                     ${c.muted('# create ~/.magic/.env')}`);
+  lines.push(`     ${c.muted('2.')} ${c.teal.bold('rpc set <https://...>')}    ${c.muted('# set a paid RPC (Helius/QuickNode/Triton)')}`);
+  lines.push(`     ${c.muted('3.')} ${c.teal.bold('setup')}                    ${c.muted('# on-chain UDL + basket + delegate')}`);
+  lines.push(`     ${c.muted('4.')} ${c.teal.bold('deposit USDC 50')}          ${c.muted('# fund the basket')}`);
+  lines.push(`     ${c.muted('5.')} ${c.teal.bold('long SOL 5 2x')}            ${c.muted('# open a 2x long with 5 USDC collateral')}`);
+  lines.push(`     ${c.muted('6.')} ${c.teal.bold('monitor')}                  ${c.muted('# live market TUI (q to exit)')}`);
+  lines.push('');
+
+  // ─── Trading syntax cheatsheet ─────────────────────────────────────────
+  lines.push(`  ${c.cyan.bold('SYNTAX')}    ${c.muted('Side-first or verb-first; both work everywhere.')}`);
+  lines.push(`     ${c.long.bold('long')}  ${c.muted('|')}  ${c.short.bold('short')}  ${c.muted('|')}  ${c.primary('open')}  ${c.muted('|')}  ${c.primary('close')}  ${c.muted('|')}  ${c.primary('limit')}  ${c.muted('|')}  ${c.primary('reverse')}  ${c.muted('|')}  ${c.primary('partial')}  ${c.muted('|')}  ${c.primary('add')}  ${c.muted('/')}  ${c.primary('remove')}`);
+  lines.push(`     ${c.faint('Args order:  <market> <side?> <collateral> <leverage> [tp <px>] [sl <px>]')}`);
+  lines.push('');
+
+  // ─── Groups, two columns where it fits ──────────────────────────────────
   for (const group of HELP_GROUPS) {
-    lines.push(`  ${c.cyan.bold(group.title)}`);
-    const cmdWidth = Math.max(...group.entries.map((e) => e.cmd.length)) + 4;
+    lines.push(`  ${c.cyan.bold(group.title.toUpperCase())}`);
+    const cmdW = Math.max(...group.entries.map((e) => e.cmd.length)) + 2;
     for (const e of group.entries) {
-      lines.push(`    ${c.primary(e.cmd.padEnd(cmdWidth))}${c.muted(e.hint)}`);
+      lines.push(`     ${c.teal(helpPad(e.cmd, cmdW))} ${c.muted(e.hint)}`);
     }
     lines.push('');
   }
 
-  lines.push(`  ${c.faint('━'.repeat(72))}`);
-  lines.push(`    ${c.primary('help'.padEnd(34))}${c.muted('Show this reference')}`);
-  lines.push(`    ${c.primary('clear'.padEnd(34))}${c.muted('Clear the screen')}`);
-  lines.push(`    ${c.primary('exit'.padEnd(34))}${c.muted('Close the terminal')}`);
+  // ─── Built-ins ──────────────────────────────────────────────────────────
+  lines.push(`  ${c.cyan.bold('BUILT-INS')}`);
+  lines.push(`     ${c.teal('help <cmd>'.padEnd(20))} ${c.muted('Per-verb usage hint (e.g. ' + c.teal.italic('help open') + ')')}`);
+  lines.push(`     ${c.teal('clear'.padEnd(20))} ${c.muted('Clear the screen')}`);
+  lines.push(`     ${c.teal('exit'.padEnd(20))} ${c.muted('Close the terminal')}`);
   lines.push('');
-  lines.push(`  ${c.muted('Quick start:')}  ${c.teal.bold('account')} ${c.muted('→')} ${c.teal.bold('deposit USDC 50')} ${c.muted('→')} ${c.teal.bold('long SOL 5 2x')} ${c.muted('→')} ${c.teal.bold('monitor')}`);
+
+  // ─── Footer — agent + safety pointers ──────────────────────────────────
+  lines.push(`  ${c.faint(light)}`);
+  lines.push(`  ${c.muted('Agent mode:')}  ${c.cyan('NO_DNA=1 magic <verb>')}  ${c.muted('→ JSON output, no prompts (https://no-dna.org)')}`);
+  lines.push(`  ${c.muted('Health:')}      ${c.cyan('doctor')} ${c.muted('and')} ${c.cyan('perf')} ${c.muted('show RPC / cache / ER state at a glance')}`);
+  lines.push(`  ${c.muted('Safety:')}      ${c.cyan('kill')} ${c.muted('refuses signing across restarts; ')}${c.cyan('resume')} ${c.muted('to re-enable')}`);
+  lines.push(`  ${c.muted('Tab + ↑↓:')}   ${c.muted('verb completion + history navigation')}`);
   lines.push('');
   return lines.join('\n');
 }
@@ -834,7 +928,7 @@ export class MagicTerminal {
     if (this.config.programIdOverride) return this.config.programIdOverride;
     try {
       const cluster = this.config.network === 'devnet' ? 'devnet' : 'mainnet-beta';
-      const p = MagicSDK_PoolConfig.fromIdsByName(this.config.poolName, cluster);
+      const p = getPoolConfig(this.config.poolName, cluster);
       return new PublicKey(p.programId).toBase58();
     } catch {
       return '—';
@@ -1141,7 +1235,14 @@ export class MagicTerminal {
     const startedAt = Date.now();
     let result: ToolResult;
     try {
-      result = await this.engine.dispatch(parsed.alias, parsed.params, this.context);
+      // withSpinner is a no-op if (a) we're in NO_DNA/non-TTY mode or
+      // (b) the dispatch resolves within 200ms. So the happy path
+      // (cache-hit reads, fast trades) shows nothing; only genuinely slow
+      // ops surface a "submitting…" indicator.
+      result = await withSpinner(
+        spinnerLabelFor(parsed.alias),
+        () => this.engine.dispatch(parsed.alias, parsed.params, this.context),
+      );
     } catch (err) {
       this.lastFailed = true;
       const msg = err instanceof Error ? err.message : String(err);
