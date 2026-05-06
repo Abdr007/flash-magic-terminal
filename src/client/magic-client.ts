@@ -2299,6 +2299,7 @@ export class MagicTradeClient {
       const sig = await sendAndConfirmTransaction(this.l1Connection, tx, signers, {
         commitment: 'confirmed',
         skipPreflight: this.network === 'mainnet-beta',
+        maxRetries: 5,
       });
       guard.recordSigning();
       guard.logAudit({
@@ -2315,6 +2316,42 @@ export class MagicTradeClient {
       this.reads.bust('vault:');
       return sig;
     } catch (err) {
+      // POST-EXPIRY RECOVERY: when a slow / rate-limited RPC can't poll the
+      // signature to confirmation within the blockhash window (~90s),
+      // sendAndConfirmTransaction throws "Signature X has expired: block
+      // height exceeded" — but the tx itself often DID land. We extract the
+      // signature from the error message and re-check status; if the chain
+      // confirms it, we treat the operation as success rather than telling
+      // the user "failed" when their funds already moved.
+      //
+      // This is the most-common failure mode on public Solana mainnet RPC
+      // (rate-limited polling can't keep up with finalize).
+      const msg = getErrorMessage(err);
+      const sigMatch = msg.match(/Signature\s+([1-9A-HJ-NP-Za-km-z]{43,88})\s+has expired/);
+      if (sigMatch) {
+        const sig = sigMatch[1];
+        try {
+          // Wait one slot then check status. confirmed/finalized = it landed.
+          await new Promise((r) => setTimeout(r, 1500));
+          const statusResp = await this.l1Connection.getSignatureStatuses([sig], { searchTransactionHistory: true });
+          const st = statusResp.value[0];
+          if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized') && !st.err) {
+            log.warn('magic-client', `${context}: sig ${sig.slice(0, 8)} expired-but-confirmed; treating as success`);
+            guard.recordSigning();
+            guard.logAudit({
+              timestamp: new Date().toISOString(),
+              type: auditType,
+              walletAddress: this.walletAddress,
+              result: 'confirmed',
+              txSignature: sig,
+              reason: `${context} (recovered post-expiry)`,
+            });
+            this.reads.bust('portfolio:');
+            this.reads.bust('vault:');
+            return sig;
+          }
+        } catch { /* recovery best-effort */ }
+      }
       guard.logAudit({
         timestamp: new Date().toISOString(),
         type: auditType,

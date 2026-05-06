@@ -1336,27 +1336,10 @@ export const magicAccount: ToolDefinition = {
   description: 'Show Flash Account (basket) and wallet balances side-by-side per token.',
   async execute(_params, context): Promise<ToolResult> {
     const client = buildMagicClient(context);
-    const [basket, walletBalances] = await Promise.all([
-      client.getAvailableBalances(),
-      context.walletManager.getTokenBalances().catch(() => ({ sol: 0, tokens: [] })),
-    ]);
 
-    // Index wallet by symbol; SOL comes back separately as `sol` (in SOL).
-    const walletBySymbol = new Map<string, number>();
-    walletBySymbol.set('SOL', walletBalances.sol);
-    if (walletBalances.tokens) {
-      for (const t of walletBalances.tokens) {
-        // WSOL → SOL aggregation (a wrapped SOL ATA still represents SOL).
-        const sym = t.symbol === 'WSOL' ? 'SOL' : t.symbol;
-        walletBySymbol.set(sym, (walletBySymbol.get(sym) ?? 0) + t.amount);
-      }
-    }
-
-    // Mirror the V2 UI's Account tab — only show tokens that are actually
-    // depositable as collateral. These are the unique LOCK custodies referenced
-    // by the pool's markets (e.g. USDC, SOL, BTC, HYPE, ZEC, SPY). Pure trade-
-    // only custodies (AAPL, AMZN, EUR, etc.) are noise here because you can't
-    // deposit/withdraw them.
+    // Determine which tokens we actually need to render before we fan out
+    // oracle reads — keeps cold cost to one fetch per non-stable lock symbol
+    // even on a fresh process. Lock custodies = the only depositable tokens.
     const lockCustodies = new Set<string>();
     for (const m of client.poolConfig.markets) {
       const lockCu = client.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(m.collateralCustody));
@@ -1372,6 +1355,42 @@ export const magicAccount: ToolDefinition = {
       return aS - bS || a.localeCompare(b);
     });
 
+    // Two-phase fetch: balances first (cheap), then oracle quotes ONLY for
+    // tokens with a non-zero balance. The public mainnet RPC chokes (429s)
+    // when a single command issues 7+ simulate-based oracle reads in
+    // parallel; most of those reads are for tokens the user holds zero of
+    // anyway, so they're pure waste. Skipping zero-balance oracle calls cuts
+    // the typical case from N reads to 1-2.
+    const [basket, walletBalances] = await Promise.all([
+      client.getAvailableBalances(),
+      context.walletManager.getTokenBalances().catch(() => ({ sol: 0, tokens: [] })),
+    ]);
+
+    // Index wallet by symbol HERE (early) so the held-token check below
+    // can read it.
+    const walletBySymbol = new Map<string, number>();
+    walletBySymbol.set('SOL', walletBalances.sol);
+    if (walletBalances.tokens) {
+      for (const t of walletBalances.tokens) {
+        const sym = t.symbol === 'WSOL' ? 'SOL' : t.symbol;
+        walletBySymbol.set(sym, (walletBySymbol.get(sym) ?? 0) + t.amount);
+      }
+    }
+
+    const nonStable = sorted.filter((s) => !stableSet.has(s));
+    const heldNonStable = nonStable.filter((s) => {
+      const flash = basket.get(s)?.available ?? 0;
+      const wal = walletBySymbol.get(s) ?? 0;
+      return flash > 0 || wal > 0;
+    });
+    // fetchOraclePrice's cache de-dupes anything we DID query during this
+    // process so back-to-back `account` calls cost zero extra RPC.
+    const oraclePrices = await Promise.all(
+      heldNonStable.map((s) => client.fetchOraclePrice(s).catch(() => 0)),
+    );
+    const priceBySymbol = new Map<string, number>();
+    heldNonStable.forEach((s, i) => priceBySymbol.set(s, oraclePrices[i] ?? 0));
+
     // Per-token brand colors — picks up the V2 UI's vibe (USDC teal, SOL purple,
     // BTC orange, etc.). Falls back to primary white for unknown symbols.
     const TOKEN_COLOR: Record<string, (s: string) => string> = {
@@ -1384,21 +1403,44 @@ export const magicAccount: ToolDefinition = {
     };
     const colorFor = (sym: string): ((s: string) => string) => TOKEN_COLOR[sym] ?? c.primary;
 
-    const fmt = (n: number, decimals: number, isStable: boolean): string => {
-      if (!Number.isFinite(n) || n === 0) {
-        return c.faint(isStable ? '$0.00' : '0.0000');
+    // Sub-cent amounts ($0.005 floor) are dust. Showing 6-decimal values for
+    // 0.000032 SOL is confusing — it implies meaningful state when the amount
+    // is worthless. Hide as a single dim em dash; the raw value is still in
+    // the structured `data` payload for any caller that wants the precise
+    // number.
+    const DUST_USD = 0.005;
+    const fmtCell = (
+      tokenAmount: number,
+      symbol: string,
+      decimals: number,
+      isStable: boolean,
+    ): string => {
+      if (!Number.isFinite(tokenAmount) || tokenAmount === 0) {
+        return c.faint('—');
       }
-      const txt = isStable ? `$${n.toFixed(2)}` : n.toFixed(decimals === 6 ? 2 : 6);
-      return c.primary.bold(txt);
+      // Stable: token amount IS the USD value.
+      if (isStable) {
+        if (tokenAmount < DUST_USD) return c.faint('—');
+        return c.primary.bold(`$${tokenAmount.toFixed(2)}`);
+      }
+      // Non-stable: show raw token amount + USD in muted parens.
+      const px = priceBySymbol.get(symbol) ?? 0;
+      const usd = tokenAmount * px;
+      if (usd > 0 && usd < DUST_USD) return c.faint('—');
+      const tokenDecimals = decimals === 6 ? 4 : 6;
+      const tokenStr = tokenAmount.toFixed(tokenDecimals);
+      const usdStr = px > 0 ? `  ${c.muted(`$${usd.toFixed(2)}`)}` : '';
+      return c.primary.bold(tokenStr) + usdStr;
     };
 
     // Column widths: vlen-aware via `pad` so ANSI codes don't break alignment.
     const COL_TOKEN = 12;
-    const COL_FLASH = 22;
-    const COL_WALLET = 18;
+    const COL_FLASH = 28;
+    const COL_WALLET = 28;
 
-    // Build the table as a single multi-line string (one card row), so the
-    // accent bar sits flush left and we don't pay LABEL_W's 14-char gutter.
+    let totalFlashUsd = 0;
+    let totalWalletUsd = 0;
+
     const tableLines: string[] = [];
     tableLines.push(
       pad(c.muted('Token'), COL_TOKEN) +
@@ -1413,13 +1455,33 @@ export const magicAccount: ToolDefinition = {
       const bal = basket.get(sym);
       const flashAvail = bal?.available ?? 0;
       const wallet = walletBySymbol.get(sym) ?? 0;
+
+      // USD aggregation for the totals line (skip dust).
+      if (Number.isFinite(flashAvail) && flashAvail > 0) {
+        const usd = isStable ? flashAvail : flashAvail * (priceBySymbol.get(sym) ?? 0);
+        if (usd >= DUST_USD) totalFlashUsd += usd;
+      }
+      if (Number.isFinite(wallet) && wallet > 0) {
+        const usd = isStable ? wallet : wallet * (priceBySymbol.get(sym) ?? 0);
+        if (usd >= DUST_USD) totalWalletUsd += usd;
+      }
+
       const dot = colorFor(sym)('●');
       tableLines.push(
         pad(`${dot}  ${colorFor(sym).bind(null)(sym)}`, COL_TOKEN) +
-        pad(fmt(flashAvail, decimals, isStable), COL_FLASH) +
-        fmt(wallet, decimals, isStable),
+        pad(fmtCell(flashAvail, sym, decimals, isStable), COL_FLASH) +
+        fmtCell(wallet, sym, decimals, isStable),
       );
     }
+
+    // Totals: a clean USD line at the bottom so the user can sanity-check
+    // their net position at a glance, without having to mental-math each row.
+    tableLines.push(c.faint('─'.repeat(COL_TOKEN + COL_FLASH + COL_WALLET)));
+    tableLines.push(
+      pad(c.muted('Σ USD'), COL_TOKEN) +
+      pad(c.long.bold(`$${totalFlashUsd.toFixed(2)}`), COL_FLASH) +
+      c.long.bold(`$${totalWalletUsd.toFixed(2)}`),
+    );
 
     // Each table line becomes its own card row with empty label so the accent
     // bar precedes free-form text without the 14-char label gutter.
@@ -1449,6 +1511,9 @@ export const magicAccount: ToolDefinition = {
       data: {
         flashAccount: Object.fromEntries(basket),
         wallet: Object.fromEntries(walletBySymbol),
+        prices: Object.fromEntries(priceBySymbol),
+        totalFlashUsd,
+        totalWalletUsd,
       },
     };
   },
@@ -2493,7 +2558,14 @@ export const magicDoctor: ToolDefinition = {
         return { url: active.url, label: active.label, slot };
       });
       if (r.err) probes.push({ name: 'rpc', status: 'FAIL', ms: r.ms, detail: getErrorMessage(r.err), hint: 'Try `rpc list` then `rpc test`. Set a paid RPC via `rpc set <url>`.' });
-      else probes.push({ name: 'rpc', status: r.ms > 1000 ? 'WARN' : 'OK', ms: r.ms, detail: `${r.ok!.label} · slot ${r.ok!.slot}` });
+      else {
+        const isPublic = /api\.(mainnet-beta|devnet)\.solana\.com/i.test(r.ok!.url);
+        const status: 'OK' | 'WARN' = isPublic || r.ms > 1000 ? 'WARN' : 'OK';
+        const hint = isPublic
+          ? 'Public RPC = aggressive rate limits + slow polls → "block height exceeded" on deposit/withdraw. Get a free Helius/QuickNode/Triton key and run `rpc set <https://...>`.'
+          : r.ms > 1000 ? 'RPC is sluggish — consider switching with `rpc set <url>` or `rpc add` a backup.' : undefined;
+        probes.push({ name: 'rpc', status, ms: r.ms, detail: `${r.ok!.label} · slot ${r.ok!.slot}`, hint });
+      }
     }
 
     // 3. ER router
