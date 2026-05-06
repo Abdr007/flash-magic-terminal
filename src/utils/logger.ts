@@ -11,6 +11,7 @@ import { appendFile, appendFileSync, mkdirSync, existsSync, writeFileSync, chmod
 import { dirname, resolve } from 'path';
 import { homedir } from 'os';
 import chalk from 'chalk';
+import { redactCommonSecrets } from '../security/redact-secrets.js';
 
 const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024;
 const BACKGROUND_CATEGORIES = new Set(['HEALTH', 'RETRY', 'ORACLE', 'MAINTENANCE']);
@@ -116,31 +117,31 @@ export class Logger {
     }
   }
 
-  /** Redact secrets/keys/URLs before writing. */
+  /**
+   * Redact secrets/keys/URLs before writing. Layered: shared
+   * aggressive patterns from `redactCommonSecrets`, plus the
+   * logger-specific ed25519-with-context pattern that we don't
+   * apply to audit logs (audit log values are all base58 sigs and
+   * don't carry the `secretKey:` / `key=` markers).
+   */
   private scrub(text: string): string {
-    return text
-      .replace(/api[_-]?key=[^&\s"]+/gi, 'api_key=***')
-      .replace(/sk-ant-[^\s"]+/g, 'sk-ant-***')
-      .replace(/gsk_[^\s"]+/g, 'gsk_***')
-      // Telegram bot tokens have the shape `<digits>:<35+ urlsafe>` and most
-      // commonly appear inline in URLs (api.telegram.org/bot<token>/...).
-      .replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>')
-      .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, '<bot-token>')
-      // Likely ed25519 private key — only when preceded by an obvious key
-      // context (`secretKey:`, `private:`, `=`, etc.). Solana tx signatures
-      // are 86-88 base58 chars too, so an unconditional 88-char redaction
-      // would also strip 20-30% of real signatures from the audit log,
-      // making forensics unreadable. The narrower context anchor preserves
-      // signatures while still catching key-shaped material.
-      .replace(/(secretKey|privateKey|private|secret_key|key)\s*[:=]\s*([1-9A-HJ-NP-Za-km-z]{86,88})/gi,
-        (_m, label: string) => `${label}=***REDACTED***`)
-      .replace(/(["'])([1-9A-HJ-NP-Za-km-z]{86,88})\1\s*,?\s*\/\/\s*priv/gi,
-        (_m, q: string) => `${q}***REDACTED***${q}`)
-      // Only collapse URLs that carry an obvious credential — keep the full
-      // path otherwise so audit-log Solscan-style links remain useful.
-      .replace(/https?:\/\/[^\s"']*(?:api[_-]?key=|auth=|token=|@)[^\s"']*/gi, (url) => {
-        try { return new URL(url).origin + '/***'; } catch { return url; }
-      });
+    let out = redactCommonSecrets(text);
+    // Likely ed25519 private key — only when preceded by an obvious key
+    // context (`secretKey:`, `private:`, `=`, etc.). Solana tx signatures
+    // are 86-88 base58 chars too, so an unconditional 88-char redaction
+    // would also strip 20-30% of real signatures from the audit log,
+    // making forensics unreadable. The narrower context anchor preserves
+    // signatures while still catching key-shaped material.
+    out = out.replace(/(secretKey|privateKey|private|secret_key|key)\s*[:=]\s*([1-9A-HJ-NP-Za-km-z]{86,88})/gi,
+      (_m, label: string) => `${label}=***REDACTED***`);
+    out = out.replace(/(["'])([1-9A-HJ-NP-Za-km-z]{86,88})\1\s*,?\s*\/\/\s*priv/gi,
+      (_m, q: string) => `${q}***REDACTED***${q}`);
+    // Only collapse URLs that carry an obvious credential — keep the full
+    // path otherwise so audit-log Solscan-style links remain useful.
+    out = out.replace(/https?:\/\/[^\s"']*(?:api[_-]?key=|auth=|token=|@)[^\s"']*/gi, (url) => {
+      try { return new URL(url).origin + '/***'; } catch { return url; }
+    });
+    return out;
   }
 
   private writeToFile(entry: LogEntry): void {

@@ -172,7 +172,7 @@ export class VolumeIndexer {
       if (existsSync(this.logFilePath) && statSync(this.logFilePath).size > MAX_FILE_BYTES) {
         this.compact();
       }
-      appendFileSync(this.logFilePath, JSON.stringify(ev) + '\n');
+      appendFileSync(this.logFilePath, JSON.stringify(ev) + '\n', { mode: 0o600 });
       this.appendFailures = 0;
     } catch (err) {
       this.appendFailures++;

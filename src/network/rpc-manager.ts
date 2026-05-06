@@ -15,6 +15,7 @@
 import { Connection } from '@solana/web3.js';
 import { getLogger } from '../utils/logger.js';
 import { getErrorMessage } from '../utils/retry.js';
+import { validateRpcUrl } from '../config/index.js';
 
 export interface RpcEndpoint {
   url: string;
@@ -108,10 +109,17 @@ export class RpcManager {
 
   setConnectionChangeCallback(cb: ConnectionChangeCallback): void { this.onChange = cb; }
 
-  /** Add a new endpoint. Returns false if URL already present. */
+  /**
+   * Add a new endpoint. Returns false if URL already present.
+   * Validates that the URL is https-only and free of embedded creds —
+   * defense-in-depth against config writes that bypass the
+   * `loadConfig` boot-time check (e.g., a dynamic `rpc add` from the
+   * REPL while the user is connected via untrusted remote shell).
+   */
   addEndpoint(url: string, label?: string): boolean {
-    if (this.endpoints.some((ep) => ep.url === url)) return false;
-    this.endpoints.push({ url, label: label ?? labelFromUrl(url) });
+    const safe = validateRpcUrl(url, 'rpc-manager.addEndpoint');
+    if (this.endpoints.some((ep) => ep.url === safe)) return false;
+    this.endpoints.push({ url: safe, label: label ?? labelFromUrl(safe) });
     return true;
   }
 
@@ -129,9 +137,15 @@ export class RpcManager {
     return true;
   }
 
-  /** Switch the active endpoint. Returns false if not found / already active. */
+  /**
+   * Switch the active endpoint. Returns false if not found / already
+   * active. Validates the URL even though it's already in our list
+   * — avoids any path where a stored endpoint with downgraded scheme
+   * (http://) could become live via this method.
+   */
   switchTo(url: string): boolean {
-    const idx = this.endpoints.findIndex((ep) => ep.url === url);
+    const safe = validateRpcUrl(url, 'rpc-manager.switchTo');
+    const idx = this.endpoints.findIndex((ep) => ep.url === safe);
     if (idx < 0 || idx === this.activeIdx) return false;
     this.activeIdx = idx;
     this._conn = new Connection(this.endpoints[idx].url, 'confirmed');

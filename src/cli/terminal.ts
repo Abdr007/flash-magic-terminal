@@ -171,7 +171,7 @@ const TRADE_VERBS = new Set(['long', 'short', 'buy', 'sell']);
 
 // CLI verb → tool alias (engine resolves the right ToolDefinition).
 const VERB_ALIASES: Record<string, string> = {
-  portfolio: 'portfolio', positions: 'portfolio',
+  portfolio: 'portfolio', positions: 'portfolio', holdings: 'portfolio',
   status: 'status', markets: 'markets',
   delegation: 'delegation', setup: 'setup',
   deposit: 'deposit', withdraw: 'withdraw',
@@ -682,10 +682,12 @@ const HELP_GROUPS: HelpGroup[] = [
       { cmd: 'deposit USDC 50',                hint: 'Fund the basket with 50 USDC' },
       { cmd: 'deposit SOL 0.1',                hint: 'Deposit 0.1 SOL collateral' },
       { cmd: 'withdraw USDC 25',               hint: 'Withdraw 25 USDC to wallet' },
+      { cmd: 'withdraw USDC all',              hint: 'Withdraw the entire available balance (`max` / `100%` also work)' },
       { cmd: 'withdraw-status',                hint: 'Did the last withdraw actually land on-chain? (chain-truth)' },
       { cmd: 'withdraw-watch',                 hint: 'Tail in-flight withdraw confirmations until landed/expired' },
       { cmd: 'vault',                          hint: 'Show per-token balances + locked + available' },
       { cmd: 'account',                        hint: 'Flash Account vs wallet balance, side-by-side (V2)' },
+      { cmd: 'acc',                            hint: 'Alias of `account`' },
       { cmd: 'settle',                         hint: 'Drain pending credits/debits across all custodies' },
       { cmd: 'settle USDC',                    hint: 'Settle one custody only' },
     ],
@@ -694,14 +696,17 @@ const HELP_GROUPS: HelpGroup[] = [
     title: 'Portfolio & Markets',
     entries: [
       { cmd: 'portfolio',                      hint: 'On-chain positions (entry, mark, PnL, liq)' },
+      { cmd: 'holdings',                       hint: 'Alias of `portfolio`' },
       { cmd: 'dashboard',                      hint: 'Vault + positions + ER health + recent trades' },
-      { cmd: 'history',                        hint: 'Recent trade journal (local)' },
+      { cmd: 'history',                        hint: 'Recent trade journal (local) — alias `trades` / `journal`' },
       { cmd: 'markets',                        hint: 'All tradable markets, grouped, with leverage caps' },
       { cmd: 'markets crypto',                 hint: 'Filter to a category' },
       { cmd: 'price SOL',                      hint: 'Live oracle price for a market' },
       { cmd: 'verify',                         hint: 'CLI/UI parity audit — basket, deposits, positions' },
       { cmd: 'monitor',                        hint: 'Live market monitor TUI — Pyth prices, OI, long/short (q to exit)' },
-      { cmd: 'er',                             hint: 'ER router health — latency, last error, failures' },
+      { cmd: 'er',                             hint: 'ER router health — latency, last error, failures (alias `health`)' },
+      { cmd: 'close-all',                      hint: 'Close every open position (alias `closeall`)' },
+      { cmd: 'unkill',                         hint: 'Re-arm signing after `kill` was triggered (alias `resume`)' },
     ],
   },
 ];
@@ -1089,8 +1094,15 @@ export class MagicTerminal {
     if (parsed.alias === 'open') {
       const market = String(parsed.params.market ?? '').toUpperCase();
       const sideStr = String(parsed.params.side ?? 'long').toLowerCase();
-      const collateral = Number(parsed.params.collateral ?? 0);
-      const leverage = Number(parsed.params.leverage ?? 0);
+      const rawCollateral = Number(parsed.params.collateral ?? 0);
+      const rawLeverage = Number(parsed.params.leverage ?? 0);
+      // Hard guards against NaN / Infinity slipping into the confirm
+      // card. Either would render as `NaN x` / `$NaN`, breaking trust
+      // and (worse) bypassing the per-trade size cap silently. Reject
+      // by zeroing — the downstream `previewOpen` call then surfaces
+      // a real error rather than us pretending the trade is legitimate.
+      const collateral = Number.isFinite(rawCollateral) && rawCollateral > 0 ? rawCollateral : 0;
+      const leverage = Number.isFinite(rawLeverage) && rawLeverage > 0 ? rawLeverage : 0;
       const collateralToken = parsed.params.collateralToken
         ? String(parsed.params.collateralToken).toUpperCase()
         : 'USDC';
@@ -1137,7 +1149,7 @@ export class MagicTerminal {
         // Swap row historically exposed Flash's lock-asset mechanic
         // (SUI long → BTC lock). It read as "your USDC becomes BTC",
         // which is wrong — the position is SUI. Omitted; power users
-        // can run `inspect market <sym>` for the lock structure.
+        // can run `markets <sym>` for the lock structure.
         if ((parsed.params.tp as number | undefined) !== undefined) {
           const tp = parsed.params.tp as number;
           const pct = preview.entryPrice > 0

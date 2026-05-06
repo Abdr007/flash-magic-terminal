@@ -418,7 +418,12 @@ export function loadConfig(): MagicConfig {
     // Strict parse: an unrecognised value (e.g. `disable`) throws instead
     // of silently falling back to true. A safety-critical gate must never
     // mis-interpret user intent.
-    autoConfirm: safeEnvBoolStrict('MAGIC_AUTO_CONFIRM', file.auto_confirm ?? true),
+    // Default `false` — show the confirm gate before every signing
+    // verb. Matches what the `magic init` wizard writes to a fresh
+    // `.env`, and what THREAT_MODEL.md §"Defence layers" promises.
+    // Power users running an agent / scripted flow flip this to `true`
+    // explicitly via env var or .env.
+    autoConfirm: safeEnvBoolStrict('MAGIC_AUTO_CONFIRM', file.auto_confirm ?? false),
     fastConfirm: safeEnvBool('MAGIC_FAST_CONFIRM', file.fast_confirm ?? true),
     maxCollateralPerTrade: safeEnvNumber('MAX_COLLATERAL_PER_TRADE', file.max_collateral_per_trade ?? 0),
     maxPositionSize: safeEnvNumber('MAX_POSITION_SIZE', file.max_position_size ?? 0),

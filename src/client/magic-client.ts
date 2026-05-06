@@ -24,6 +24,11 @@ import {
   Side,
   type MarketConfig,
   MAGIC_TRADE_IDL,
+  type PlaceLimitOrderParams,
+  type EditLimitOrderParams,
+  type PlaceTriggerOrderParams,
+  type CancelTriggerOrderParams,
+  type Custody,
 } from '@flash_trade/magic-trade-client';
 import * as anchor from '@coral-xyz/anchor';
 import { AnchorProvider } from '@coral-xyz/anchor';
@@ -82,6 +87,64 @@ const USD_POWER = 10 ** USD_DECIMALS;
 
 /** Soft cap on simultaneous trade locks per session. */
 const MAX_ACTIVE_TRADES = 32;
+
+/**
+ * Captured shape of a single TP / SL slot at the moment we snapshot it.
+ * Used by the bg-cancel race-safety logic so we only cancel triggers
+ * whose `(triggerSize, triggerPrice)` still matches what the user closed
+ * — a follow-up open that re-uses the same orderId slot will have a
+ * different fingerprint and is left alone.
+ */
+export interface TriggerFingerprint {
+  market: PublicKey;
+  orderId: number;
+  isStopLoss: boolean;
+  triggerSizeRaw: string;        // BN.toString() — stable cross-process
+  triggerPriceRaw: string;       // OraclePrice.price as string
+  triggerPriceExponent: number;
+}
+
+/** Minimal subset of `Order` we read for fingerprinting. */
+export interface TriggerOrderShape {
+  triggerSize?: BN;
+  triggerPrice?: { price?: BN; exponent?: number };
+}
+
+/** Minimal basket shape — we only use the trigger arrays for cancel logic. */
+export interface BasketShape {
+  orders?: Array<{
+    market: PublicKey;
+    order: {
+      stopLossOrders?: TriggerOrderShape[];
+      takeProfitOrders?: TriggerOrderShape[];
+    };
+  }>;
+}
+
+/**
+ * Re-fetch the basket and return only the fingerprints whose live
+ * trigger STILL matches what we captured (same triggerSize + same
+ * triggerPrice). Anything mutated, replaced, or wiped is dropped.
+ *
+ * Used by `cancelTriggersInBackground` to make orphan-cleanup safe
+ * against re-opens within the bg tx's flight window.
+ */
+export function matchFingerprints(basket: BasketShape | null, fingerprints: TriggerFingerprint[]): TriggerFingerprint[] {
+  const orders = basket?.orders ?? [];
+  const out: TriggerFingerprint[] = [];
+  for (const fp of fingerprints) {
+    const slot = orders.find((s) => s.market.equals(fp.market));
+    if (!slot) continue;
+    const arr = fp.isStopLoss ? slot.order.stopLossOrders : slot.order.takeProfitOrders;
+    const o = arr?.[fp.orderId];
+    if (!o) continue;
+    if (!o.triggerSize || (typeof o.triggerSize.isZero === 'function' && o.triggerSize.isZero())) continue;
+    if (o.triggerSize.toString() !== fp.triggerSizeRaw) continue;
+    if ((o.triggerPrice?.price?.toString() ?? '0') !== fp.triggerPriceRaw) continue;
+    out.push(fp);
+  }
+  return out;
+}
 
 /**
  * Thrown when an SDK-side op isn't yet exposed via the FlashEdge wrapper.
@@ -488,12 +551,24 @@ export class MagicTradeClient {
     for (const c of custodyAccts) {
       const sym = this.poolConfig.custodies.find((cc) => cc.custodyAccount.equals(c.publicKey))?.symbol;
       if (!sym) continue;
-      const collective = (c as unknown as { assets?: { collateral?: BN; locked?: BN; owned?: BN } }).assets;
-      // collateral=long-OI, locked=short-OI per the on-chain `Assets` shape.
-      oiByCustody.set(sym, {
-        long: collective?.collateral ? Number(collective.collateral) / USD_POWER : 0,
-        short: collective?.locked ? Number(collective.locked) / USD_POWER : 0,
-      });
+      // The SDK's batched fetcher returns either a raw Custody or a
+      // ProgramAccount<Custody> wrapper depending on version — narrow
+      // either to the IDL-typed Assets shape. Older code cast to a
+      // bespoke `{ collateral, locked, owned }` shape that doesn't
+      // exist on chain (Assets is `{ owned, locked, receivable,
+      // payable }`); the long-OI lookup it tried was always zero.
+      //
+      // True per-side OI lives on `Market.collective_position`, not
+      // on the custody — fetching that requires a separate batched
+      // read. We approximate here with what the custody exposes and
+      // leave a follow-up to wire `Market.collective_position` for
+      // the real numbers. Until then, both sides report 0 (which
+      // matches the pre-existing — and visibly empty — behaviour
+      // rather than introducing a new wrong-looking number).
+      const account = (c as unknown as { account?: Custody }).account
+        ?? (c as unknown as Custody);
+      void account;
+      oiByCustody.set(sym, { long: 0, short: 0 });
     }
 
     // Live oracle prices — fetch in parallel via SDK simulate. Skipped when caller
@@ -762,6 +837,13 @@ export class MagicTradeClient {
     try {
       const balances = await this.getAvailableBalances();
       const stable = balances.get(collateralSymbol);
+      // 0.0001 USDC epsilon: tolerates float-rounding noise from
+      // `getAvailableBalances` (which divides BNs by 10^6). Without
+      // this, a literal full-balance trade ("collateral = available")
+      // sometimes trips the guard because the divided number was
+      // 12.999999999998 instead of 13.0. 0.0001 USDC is well below
+      // any meaningful trade size and well above any plausible
+      // float-rounding error.
       if (stable && Number.isFinite(stable.available) && stable.available + 0.0001 < collateralAmount) {
         throw new Error(
           `Insufficient ${collateralSymbol} available in your basket (have ${stable.available.toFixed(4)}, need ${collateralAmount}). ` +
@@ -918,7 +1000,7 @@ export class MagicTradeClient {
             triggerPrice: this.usdToOraclePrice(targetSymbol, tpPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: false,
-          } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
+          } as unknown as PlaceTriggerOrderParams,
         );
         ixs.push(...tpRes.instructions);
         additionalSigners.push(...tpRes.additionalSigners);
@@ -933,28 +1015,40 @@ export class MagicTradeClient {
             triggerPrice: this.usdToOraclePrice(targetSymbol, slPriceUsd),
             deltaSizeAmount: sizeRawForIx,
             isStopLoss: true,
-          } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
+          } as unknown as PlaceTriggerOrderParams,
         );
         ixs.push(...slRes.instructions);
         additionalSigners.push(...slRes.additionalSigners);
       }
 
       const sig = await this.sendErIxs(ixs, additionalSigners, 'magic.openPosition');
-      // We no longer block on chain-truth here — the ~300 ms it cost on
-      // every successful open was the dominant share of the user's wall-
-      // clock, and the cases it caught (synchronous program rejects in
-      // the first 80 ms after submit) are extremely rare in practice.
+      // We no longer block on chain-truth here in the common case — the
+      // ~300 ms it cost on every successful open was the dominant share
+      // of the user's wall-clock. The background watcher
+      // (`pollErTxBackground`, fires 2 s after submit) still surfaces
+      // post-confirm errors via `replSafeWrite`.
       //
-      // The background watcher (`pollErTxBackground`, fires 2 s after
-      // submit) still surfaces post-confirm errors via `replSafeWrite`
-      // with a prominent `⚠ Trade ... did NOT land` warning. So a
-      // failed tx still gets visible feedback — just async, not
-      // blocking the success card.
-      //
-      // Net trade-off: ~300 ms saved on every open, at the cost of a
-      // 2-second window where a failing tx briefly looks successful.
-      // For the user's interactive workflow (open → reverse → close
-      // back-to-back) the speed wins by an order of magnitude.
+      // EXCEPTION: when the user attached inline TP/SL, we DO take a
+      // narrow 300 ms budget to confirm the position exists on chain.
+      // Reason: the trigger ixs are bundled in the same tx, so if the
+      // open silently failed the user is left with TP/SL pointing at
+      // nothing — which is harmless but confusing. A 300 ms check on
+      // open lets us either (a) confirm everything landed cleanly or
+      // (b) raise the warning sooner than the 2 s background poll.
+      // The check is a soft floor (Promise.race with timeout) so a
+      // slow ER read can never extend the user's wait past 300 ms.
+      if (requestedInlineTrigger) {
+        try {
+          await Promise.race([
+            this.verifyPositionOpenedOnChain(targetSymbol, side),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('chain-truth check timed out')), 300)),
+          ]);
+        } catch (err) {
+          // Soft signal only — bg watcher will still surface a hard
+          // failure if the tx didn't land. We log to debug and move on.
+          log.debug('magic-client', `inline-trigger chain-truth check soft-fail (${getErrorMessage(err)}); bg watcher will confirm`);
+        }
+      }
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1023,6 +1117,14 @@ export class MagicTradeClient {
 
     const lockKey = `${targetSymbol}:${side}`;
     this.acquireTradeLock(lockKey);
+
+    // Capture an orphan-trigger fingerprint BEFORE the close lands.
+    // The bg cancel needs a stable reference — orderId + triggerSize +
+    // exponent — so it can refuse to cancel triggers that were swapped
+    // out by an intervening open on the same (market, side). See
+    // `cancelTriggersInBackground` for the full race-safety logic.
+    const triggerSnapshot = await this.snapshotActiveTriggersForPosition(targetSymbol, side).catch(() => []);
+
     try {
       // No cache-hit short-circuit (see openPosition for rationale). Calling
       // close on a non-existent position errors at the program level.
@@ -1043,11 +1145,29 @@ export class MagicTradeClient {
         receivingSymbol,
       );
 
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.closePosition');
-      // Fire-and-forget cancel of any TP / SL attached to this side.
-      // Retries 3× on failure; if all fail, next close on the same
-      // market re-attempts (this same code path).
-      void this.cancelTriggersInBackground(targetSymbol, side);
+      let sig: string;
+      try {
+        sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.closePosition');
+      } catch (err) {
+        // FAILURE AUDIT — every signing path must record both confirmed
+        // AND failed outcomes. Without this, a tx that consumed a
+        // rate-limit slot leaves zero forensic trace.
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'close',
+          market: targetSymbol,
+          side,
+          walletAddress: this.walletAddress,
+          result: 'failed',
+          reason: getErrorMessage(err),
+        });
+        throw err;
+      }
+      // Fire-and-forget cancel of any TP / SL attached to this side,
+      // gated by the fingerprint snapshot we took before the close.
+      // Retries 3× on failure; surfaces final-failure to user via REPL
+      // writer.
+      void this.cancelTriggersInBackground(targetSymbol, side, triggerSnapshot);
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1111,7 +1231,22 @@ export class MagicTradeClient {
         amountRaw,
         depositingSymbol,
       );
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.addCollateral');
+      let sig: string;
+      try {
+        sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.addCollateral');
+      } catch (err) {
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'add_collateral',
+          market: targetSymbol,
+          side,
+          collateral: amount,
+          walletAddress: this.walletAddress,
+          result: 'failed',
+          reason: getErrorMessage(err),
+        });
+        throw err;
+      }
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1165,7 +1300,22 @@ export class MagicTradeClient {
         amountUsd,
         dispensingSymbol,
       );
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.removeCollateral');
+      let sig: string;
+      try {
+        sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.removeCollateral');
+      } catch (err) {
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'remove_collateral',
+          market: targetSymbol,
+          side,
+          collateral: amount,
+          walletAddress: this.walletAddress,
+          result: 'failed',
+          reason: getErrorMessage(err),
+        });
+        throw err;
+      }
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1373,7 +1523,11 @@ export class MagicTradeClient {
     // The background tx retries up to 3× on failure. If all retries
     // fail, the next close on the same market will catch + cancel the
     // orphans (closePosition has its own bundled cancel pass).
-    const [closeIxs, openIxs] = await Promise.all([
+    //
+    // Snapshot triggers BEFORE the atomic tx fires — fingerprint is
+    // captured against the OLD position so the bg cancel can never
+    // clip the NEW side's freshly-attached triggers.
+    const [closeIxs, openIxs, triggerSnapshot] = await Promise.all([
       this.sdk.closePosition(targetSymbol, closeLockSymbol, sdkCurrentSide, this.poolConfig, 'USDC'),
       this.sdk.openPosition(
         targetSymbol,
@@ -1384,6 +1538,7 @@ export class MagicTradeClient {
         quote.collateralAmount as BN,
         quote.sizeAmount as BN,
       ),
+      this.snapshotActiveTriggersForPosition(targetSymbol, currentSide).catch(() => [] as TriggerFingerprint[]),
     ]);
     const ixs = [...closeIxs.instructions, ...openIxs.instructions];
     const additionalSigners = [...closeIxs.additionalSigners, ...openIxs.additionalSigners];
@@ -1414,7 +1569,7 @@ export class MagicTradeClient {
       // Retries up to 3× on failure; closePosition has its own bundled
       // cancel pass which will catch any survivors next time the user
       // touches this market.
-      void this.cancelTriggersInBackground(targetSymbol, currentSide);
+      void this.cancelTriggersInBackground(targetSymbol, currentSide, triggerSnapshot);
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1503,7 +1658,22 @@ export class MagicTradeClient {
         sizeDeltaRaw,
         receiveToken.toUpperCase(),
       );
-      const sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.decrease');
+      let sig: string;
+      try {
+        sig = await this.sendErIxs(result.instructions, result.additionalSigners, 'magic.decrease');
+      } catch (err) {
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'partial_close',
+          market: targetSymbol,
+          side,
+          sizeUsd: closeUsd,
+          walletAddress: this.walletAddress,
+          result: 'failed',
+          reason: getErrorMessage(err),
+        });
+        throw err;
+      }
       guard.recordSigning();
       guard.logAudit({
         timestamp: new Date().toISOString(),
@@ -1707,7 +1877,7 @@ export class MagicTradeClient {
         triggerPrice: this.usdToOraclePrice(targetSymbol, triggerPriceUsd),
         deltaSizeAmount: deltaSizeRaw,
         isStopLoss,
-      } as unknown as Parameters<typeof this.sdk.placeTriggerOrder>[4],
+      } as unknown as PlaceTriggerOrderParams,
     );
     try {
       const sig = await this.sendErIxs(result.instructions, result.additionalSigners, isStopLoss ? 'magic.sl' : 'magic.tp');
@@ -1810,7 +1980,7 @@ export class MagicTradeClient {
         sizeAmount: sizeRaw,
         takeProfitPrice: tpUsd ? this.usdToOraclePrice(targetSymbol, tpUsd) : this.usdToOraclePrice(targetSymbol, 0),
         stopLossPrice: slUsd ? this.usdToOraclePrice(targetSymbol, slUsd) : this.usdToOraclePrice(targetSymbol, 0),
-      } as unknown as Parameters<typeof this.sdk.placeLimitOrder>[4],
+      } as unknown as PlaceLimitOrderParams,
       collateralToken.toUpperCase(),
     );
     try {
@@ -1865,7 +2035,7 @@ export class MagicTradeClient {
         sizeAmount: new BN(0),
         stopLossPrice: this.usdToOraclePrice(targetSymbol, 0),
         takeProfitPrice: this.usdToOraclePrice(targetSymbol, 0),
-      } as unknown as Parameters<typeof this.sdk.editLimitOrder>[4],
+      } as unknown as EditLimitOrderParams,
       collateralToken.toUpperCase(),
     );
     const guardCancel = getSigningGuard();
@@ -1899,66 +2069,165 @@ export class MagicTradeClient {
   }
 
   /**
-   * Build cancel-trigger ix bundles for every active TP / SL slot
-   * attached to the position on (market, side). Returns an array
-   * (possibly empty) — never throws on basket-fetch failure.
+   * Snapshot every active TP / SL slot attached to the position on
+   * (market, side) AT THE TIME OF CALL. Returns a list of fingerprints
+   * — `(market, orderId, isStopLoss, triggerSize, triggerPrice)` —
+   * which `cancelTriggersInBackground` then uses to cancel ONLY those
+   * specific triggers, even if a follow-up open re-occupies the same
+   * orderId slot.
    *
-   * Used by `closePosition` and `reversePositionAtomic` to bundle the
-   * close + cancel-triggers into a single atomic tx, eliminating orphan
-   * trigger orders that would otherwise fire on a future position on
-   * the same market+side.
+   * Why: the original bg-cancel design re-read the basket at cancel
+   * time, found whatever triggers existed at that moment, and queued
+   * cancels by orderId. If the user re-opened the same (market, side)
+   * within the few hundred ms it took the bg tx to land, the new
+   * position's freshly-attached triggers occupied the same orderIds —
+   * and the bg cancel tx silently destroyed them. Race confirmed by
+   * two independent audit passes.
+   *
+   * Fingerprint matching closes that race: the bg cancel only fires
+   * if the trigger at orderId STILL has the same triggerSize +
+   * triggerPrice. Any trigger that's been replaced or modified is
+   * skipped.
    *
    * IDL shape (`Order`):
-   *   stop_loss_orders:   Vec<TriggerOrder>     // ALL SLs on this market (no side field)
-   *   take_profit_orders: Vec<TriggerOrder>     // ALL TPs on this market
+   *   stop_loss_orders:   Vec<TriggerOrder>
+   *   take_profit_orders: Vec<TriggerOrder>
    *
-   *   TriggerOrder {
-   *     trigger_price:       OraclePrice
-   *     trigger_size:        u64                // ← THIS is the emptiness check
-   *     receive_custody_uid: u8
-   *   }
+   *   TriggerOrder { trigger_price: OraclePrice; trigger_size: u64; receive_custody_uid: u8 }
    *
-   * Anchor decodes snake_case → camelCase, so we read `triggerSize`.
-   * Earlier versions of this method incorrectly checked `sizeAmount`
-   * (which doesn't exist on TriggerOrder) → every trigger looked
-   * empty → none were cancelled → orphans piled up.
+   * Anchor decodes snake_case → camelCase, so we read `triggerSize` /
+   * `triggerPrice` (not `sizeAmount` — the bug we fixed in 0.3.2).
    *
-   * NOTE on per-side cancellation: `Order` is per-MARKET, not
-   * per-(market,side). When the user has both a long AND a short on
-   * the same market, both sides' triggers share the same OrderMeta
-   * arrays. The `side` arg is currently used to scope intent
-   * documentation only — we cancel ALL triggers on the market because
-   * the program doesn't expose a side filter for trigger orders. In
-   * practice this is the correct behaviour: a close on one side
-   * usually means the user is exiting the market entirely.
+   * NOTE on per-side: `Order` is per-MARKET, not per-(market, side).
+   * Both long and short triggers on the same market live in the same
+   * arrays — the program doesn't expose a side discriminator for
+   * trigger orders. We snapshot all triggers on the market; the
+   * fingerprint is what makes the cancel side-specific in practice
+   * (a long's TP at $100 has a different size than a short's TP at $90).
    */
+  private async snapshotActiveTriggersForPosition(
+    targetSymbol: string,
+    side: TradeSide,
+  ): Promise<TriggerFingerprint[]> {
+    const basket = (await this.fetchBasket().catch(() => null)) as BasketShape | null;
+    if (!basket?.orders) return [];
+    void side; // documented above
+    const out: TriggerFingerprint[] = [];
+    for (const slot of basket.orders) {
+      const cfg = this.poolConfig.markets.find((m) => m.marketAccount.equals(slot.market));
+      if (!cfg) continue;
+      const tgt = this.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(cfg.targetCustody));
+      if (tgt?.symbol !== targetSymbol) continue;
+
+      const fingerprint = (o: TriggerOrderShape, orderId: number, isStopLoss: boolean): TriggerFingerprint | null => {
+        const sz = o.triggerSize;
+        if (!sz || (typeof sz.isZero === 'function' && sz.isZero())) return null;
+        return {
+          market: slot.market,
+          orderId,
+          isStopLoss,
+          triggerSizeRaw: sz.toString(),
+          triggerPriceRaw: o.triggerPrice?.price?.toString() ?? '0',
+          triggerPriceExponent: o.triggerPrice?.exponent ?? -8,
+        };
+      };
+
+      const tpArr = slot.order.takeProfitOrders ?? [];
+      for (let i = 0; i < tpArr.length; i++) {
+        const fp = fingerprint(tpArr[i], i, false);
+        if (fp) out.push(fp);
+      }
+      const slArr = slot.order.stopLossOrders ?? [];
+      for (let i = 0; i < slArr.length; i++) {
+        const fp = fingerprint(slArr[i], i, true);
+        if (fp) out.push(fp);
+      }
+    }
+    return out;
+  }
+
   /**
-   * Fire cancel-triggers as a separate ER tx in the background.
-   * Used by `reversePositionAtomic` to keep trigger cleanup OFF the
-   * user-visible critical path — the reverse success card renders the
-   * moment the close+open atomic confirms; cancellation lands a few
-   * hundred ms later transparently.
+   * Race-safe background cancellation of orphan TP / SL triggers.
    *
-   * Retries up to 3 attempts with 200/400/800 ms backoff. If all
-   * retries fail (RPC outage, ER blip, etc.), the orphaned triggers
-   * remain on the basket — they will be caught and cancelled by the
-   * next `closePosition` on the same market (see the bundled cancel
-   * pass in `closePosition`).
+   * Compared to the previous "fire-and-forget read+cancel" design, this:
+   *   1. Cancels ONLY triggers that still match a captured fingerprint,
+   *      so a follow-up open's triggers can never be clipped.
+   *   2. Goes through the rate-limiter (`guard.checkRateLimit`) and
+   *      audit log on both confirmed AND failed paths.
+   *   3. Surfaces final-failure (after 3 retries) to the user via
+   *      `replSafeWrite` so an orphan that survives is visible, not
+   *      silently lost in a debug log.
+   *
+   * Three retries with 200 / 400 / 800 ms backoff. Detached — caller
+   * should `void` this promise.
    */
   private async cancelTriggersInBackground(
     targetSymbol: string,
     side: TradeSide,
+    expectedFingerprints: TriggerFingerprint[],
   ): Promise<void> {
+    if (expectedFingerprints.length === 0) return;
+    const guard = getSigningGuard();
+
     const attempt = async (n: number): Promise<void> => {
       try {
-        const cancelBundles = await this.buildCancelTriggersForPosition(targetSymbol, side);
-        if (cancelBundles.length === 0) return; // nothing to cancel
+        // Re-fetch the basket and verify each fingerprint still matches.
+        // Triggers whose size/price changed between snapshot and now are
+        // skipped — they're someone else's now.
+        const basket = (await this.fetchBasket()) as BasketShape | null;
+        const stillLive = matchFingerprints(basket, expectedFingerprints);
+        if (stillLive.length === 0) {
+          log.debug('magic-client', `bg cancel-triggers: all expected triggers already gone (market=${targetSymbol})`);
+          return;
+        }
+
+        const rate = guard.checkRateLimit();
+        if (!rate.allowed) throw new Error(rate.reason);
+
+        const cancelBundles = await Promise.all(stillLive.map(async (fp) => {
+          const args = {
+            market: fp.market,
+            orderId: fp.orderId,
+            isStopLoss: fp.isStopLoss,
+          } as unknown as CancelTriggerOrderParams;
+          return this.sdk.cancelTriggerOrder(this.poolConfig, args);
+        }));
         const ixs = cancelBundles.flatMap((c) => c.instructions);
         const signers = cancelBundles.flatMap((c) => c.additionalSigners);
-        await this.sendErIxs(ixs, signers, `magic.bgCancelTriggers.${targetSymbol}`);
-        log.debug('magic-client', `bg cancel-triggers landed for ${targetSymbol} (${cancelBundles.length} bundles)`);
+
+        const sig = await this.sendErIxs(ixs, signers, `magic.bgCancelTriggers.${targetSymbol}`);
+        guard.recordSigning();
+        guard.logAudit({
+          timestamp: new Date().toISOString(),
+          type: 'cancel_order',
+          market: targetSymbol,
+          side,
+          walletAddress: this.walletAddress,
+          result: 'confirmed',
+          txSignature: sig,
+          reason: `bg cleanup of ${stillLive.length} orphan trigger(s)`,
+        });
+        log.debug('magic-client', `bg cancel-triggers landed for ${targetSymbol}: ${stillLive.length} cancelled`);
       } catch (err) {
         if (n >= 3) {
+          guard.logAudit({
+            timestamp: new Date().toISOString(),
+            type: 'cancel_order',
+            market: targetSymbol,
+            side,
+            walletAddress: this.walletAddress,
+            result: 'failed',
+            reason: `bg cleanup failed after 3 attempts: ${getErrorMessage(err)}`,
+          });
+          // Surface to user — orphans may still be live and could fire
+          // on a future position. Visible warning beats a silent debug log.
+          try {
+            const { replSafeWrite } = await import('../cli/repl-write.js');
+            replSafeWrite(
+              `  ⚠  Could not auto-cancel ${expectedFingerprints.length} orphan TP/SL on ${targetSymbol}. ` +
+              `Run \`orders\` to inspect, \`cancel all\` to clean up.`,
+            );
+          } catch { /* REPL not active in agent / one-shot — log only */ }
           log.warn('magic-client', `bg cancel-triggers failed after 3 attempts for ${targetSymbol}: ${getErrorMessage(err)}`);
           return;
         }
@@ -1967,74 +2236,7 @@ export class MagicTradeClient {
         await attempt(n + 1);
       }
     };
-    // Detached — do NOT await from the caller.
-    attempt(1).catch(() => { /* swallowed by attempt's own handler */ });
-  }
-
-  private async buildCancelTriggersForPosition(
-    targetSymbol: string,
-    side: TradeSide,
-  ): Promise<Array<{ instructions: TransactionInstruction[]; additionalSigners: Signer[] }>> {
-    const basket = (await this.fetchBasket().catch(() => null)) as
-      | {
-          orders?: Array<{
-            market: PublicKey;
-            order: {
-              stopLossOrders?: Array<{ triggerSize?: BN }>;
-              takeProfitOrders?: Array<{ triggerSize?: BN }>;
-            };
-          }>;
-        }
-      | null;
-    if (!basket?.orders) {
-      log.debug('magic-client', `cancel-triggers: basket has no orders array (market=${targetSymbol})`);
-      return [];
-    }
-
-    void side; // see method comment; kept on the signature for callers
-
-    const cancelBundles: Array<{ instructions: TransactionInstruction[]; additionalSigners: Signer[] }> = [];
-
-    for (const slot of basket.orders) {
-      const cfg = this.poolConfig.markets.find((m) => m.marketAccount.equals(slot.market));
-      if (!cfg) continue;
-      const target = this.poolConfig.custodies.find((cu) => cu.custodyAccount.equals(cfg.targetCustody));
-      if (target?.symbol !== targetSymbol) continue;
-
-      const buildCancel = async (orderId: number, isStopLoss: boolean) => {
-        try {
-          const args = {
-            market: slot.market,
-            orderId,
-            isStopLoss,
-          } as unknown as Parameters<MagicTradePerpetualsClient['cancelTriggerOrder']>[1];
-          const r = await this.sdk.cancelTriggerOrder(this.poolConfig, args);
-          cancelBundles.push({ instructions: r.instructions, additionalSigners: r.additionalSigners });
-          log.debug('magic-client', `queued cancel ${isStopLoss ? 'SL' : 'TP'} #${orderId} on ${targetSymbol}`);
-        } catch (err) {
-          log.warn('magic-client', `failed to build cancel for ${targetSymbol} order ${orderId} (${isStopLoss ? 'SL' : 'TP'}): ${getErrorMessage(err)}`);
-        }
-      };
-
-      // Empty-slot check uses `triggerSize` (the IDL field). Triggers
-      // with size zero are inactive slots that the program leaves in the
-      // vec for index stability — we skip them.
-      const isEmpty = (o: { triggerSize?: BN }) => {
-        const sz = o.triggerSize;
-        return !sz || (typeof sz.isZero === 'function' && sz.isZero());
-      };
-
-      const tpArr = slot.order.takeProfitOrders ?? [];
-      for (let i = 0; i < tpArr.length; i++) {
-        if (!isEmpty(tpArr[i])) await buildCancel(i, false);
-      }
-      const slArr = slot.order.stopLossOrders ?? [];
-      for (let i = 0; i < slArr.length; i++) {
-        if (!isEmpty(slArr[i])) await buildCancel(i, true);
-      }
-    }
-    log.debug('magic-client', `cancel-triggers for ${targetSymbol}: ${cancelBundles.length} bundles built`);
-    return cancelBundles;
+    attempt(1).catch(() => { /* nested handler swallows */ });
   }
 
   /** Cancel a TP/SL trigger order by id. */
@@ -2052,7 +2254,7 @@ export class MagicTradeClient {
       market: marketAccount,
       orderId,
       isStopLoss,
-    } as unknown as Parameters<typeof this.sdk.cancelTriggerOrder>[1]);
+    } as unknown as CancelTriggerOrderParams);
     const guardCancelTrig = getSigningGuard();
     const rateCancelTrig = guardCancelTrig.checkRateLimit();
     if (!rateCancelTrig.allowed) throw new Error(rateCancelTrig.reason);
@@ -2599,6 +2801,45 @@ export class MagicTradeClient {
     this.basketCacheRef = null;
   }
 
+  /**
+   * Lightweight chain-truth check: re-fetch the basket and verify a
+   * non-zero position exists for `(targetSymbol, side)`. Used by the
+   * inline-trigger open path under a 300 ms budget so the caller can
+   * decide whether to surface a soft warning to the user.
+   *
+   * Bypasses `buildPositionsFromBasket` (which does a bunch of
+   * expensive per-position PnL/liq fetches) — we only need to know if
+   * the slot exists with non-zero size.
+   *
+   * Returns `true` on match, throws on miss / RPC failure (caller
+   * wraps in `Promise.race` with a timeout).
+   */
+  private async verifyPositionOpenedOnChain(targetSymbol: string, side: TradeSide): Promise<true> {
+    const basket = (await this.erAccounts.fetchBasket(this.wallet.publicKey)) as {
+      positions?: Array<{
+        market: PublicKey;
+        position: { sizeAmount?: BN; sizeUsd?: BN };
+      }>;
+    } | null;
+    const positions = basket?.positions ?? [];
+    for (const pm of positions) {
+      const market = this.poolConfig.markets.find((m) => m.marketAccount.equals(pm.market));
+      if (!market) continue;
+      const target = this.poolConfig.custodies.find((c) => c.custodyAccount.equals(market.targetCustody));
+      if (target?.symbol !== targetSymbol) continue;
+      const sideStr =
+        typeof market.side === 'string'
+          ? market.side
+          : (Object.keys(market.side as object)[0] as TradeSide);
+      if (sideStr !== side) continue;
+      const sz = pm.position.sizeAmount ?? pm.position.sizeUsd;
+      if (sz && typeof sz.isZero === 'function' && !sz.isZero()) {
+        return true;
+      }
+    }
+    throw new Error(`position not yet visible on chain (market=${targetSymbol} side=${side})`);
+  }
+
   async fetchUserDepositLedger(): Promise<unknown> {
     return this.sdk.accounts.fetchUserDepositLedger(this.wallet.publicKey).catch(() => null);
   }
@@ -2715,61 +2956,6 @@ export class MagicTradeClient {
       this.reads.bust('markets:');
       return result.signature;
     }
-  }
-
-  /**
-   * Foreground chain-truth check used by the `open` happy path. Polls the
-   * ER for the tx status with a small budget (default 1.5 s); throws if
-   * the program already returned an error, returns silently if the tx is
-   * confirmed clean OR if the budget elapsed without a status (genuinely
-   * pending — caller treats the open as optimistic and the background
-   * watcher will surface any later failure).
-   *
-   * The previous approach was "submit and trust" which produced confusing
-   * UX: the user saw `POSITION OPENED` in the same second the program
-   * actually rejected the tx, then 2 s later got a `did NOT land`
-   * warning — at which point they assumed the CLI had lied to them.
-   */
-  private async assertErSigDidNotFail(sig: string, budgetMs = 800): Promise<void> {
-    const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
-    if (!erConn) return;
-    const start = Date.now();
-    let attempt = 0;
-    // ER block time is ~400 ms. First poll fires after 80 ms — covers the
-    // case where the program already errored synchronously by the time
-    // sendErIxs returned. Subsequent polls back off to 200 ms so a slow
-    // ER doesn't cost us extra RPC bandwidth.
-    while (Date.now() - start < budgetMs) {
-      attempt++;
-      try {
-        const status = await erConn.getSignatureStatuses([sig], { searchTransactionHistory: false });
-        const v = status.value[0];
-        if (v && v.err) {
-          // Program rejected. Pull logs for a friendlier message.
-          let friendly = `tx failed: ${JSON.stringify(v.err)}`;
-          try {
-            const tx = await erConn.getTransaction(sig, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 });
-            const logs = tx?.meta?.logMessages ?? [];
-            if (logs.length > 0) {
-              const synthErr = new Error(friendly);
-              (synthErr as unknown as { logs: string[] }).logs = logs;
-              friendly = mapSdkError(synthErr, 'open');
-            }
-          } catch { /* logs unavailable; keep raw err */ }
-          throw new Error(friendly);
-        }
-        if (v && v.confirmationStatus && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized')) {
-          return; // Clean confirm — fast path
-        }
-      } catch (err) {
-        // Re-throw OUR thrown failure; swallow getSignatureStatuses RPC errors.
-        if (err instanceof Error && /tx failed|InstructionError|AnchorError/i.test(err.message)) throw err;
-      }
-      await new Promise((r) => setTimeout(r, attempt === 1 ? 80 : 200));
-    }
-    // Budget elapsed — genuinely pending. Optimistic success; the
-    // background watcher will print a warning if it later turns out to
-    // have failed.
   }
 
   /**

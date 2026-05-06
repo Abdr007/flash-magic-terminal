@@ -14,6 +14,7 @@ import { appendFileSync, mkdirSync, existsSync, writeFileSync, statSync, renameS
 import { join, dirname } from 'path';
 import { homedir } from 'os';
 import { getErrorMessage } from '../utils/retry.js';
+import { redactCommonSecrets } from './redact-secrets.js';
 
 export interface SigningGuardConfig {
   /** Maximum collateral per single trade (USD). 0 = unlimited. */
@@ -79,25 +80,18 @@ const MAX_AUDIT_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_SIGNING_HISTORY = 100;
 
 /**
- * Strip credentials from any string in an audit entry. The same regex set
- * `Logger.scrub` uses for log files — kept inline here because the audit
- * log writes via `appendFileSync` directly, bypassing the logger pipeline.
+ * Strip credentials from any string in an audit entry. Builds on the
+ * shared `redactCommonSecrets` pass and adds audit-log-specific
+ * patterns (path-embedded tokens) that we DON'T strip from regular
+ * file logs (where Solscan-style URLs need to survive).
  */
 function scrubString(s: string): string {
-  let out = s;
-  // Embedded URL credentials (userinfo).
-  out = out.replace(/(https?:\/\/)([^/@\s]+)@/gi, (_m, scheme: string) => `${scheme}***@`);
-  // RPC api-key / token / secret query params.
-  out = out.replace(/([?&])(api[-_]?key|key|token|secret|auth)=([^&\s"']+)/gi,
-    (_m, p: string, q: string) => `${p}${q}=***`);
+  let out = redactCommonSecrets(s);
   // Path-embedded tokens (QuickNode/Triton style — 16+ urlsafe chars).
+  // The audit log carries no useful long URL paths, so this is safe
+  // to apply unconditionally.
   out = out.replace(/(https?:\/\/[^/\s"']+\/)([A-Za-z0-9_-]{16,})(?=[/\s"']|$)/gi,
     (_m, host: string) => `${host}***`);
-  // Telegram bot tokens.
-  out = out.replace(/bot\d{6,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>');
-  // Anthropic / Groq keys.
-  out = out.replace(/sk-ant-[A-Za-z0-9_-]{20,}/g, 'sk-ant-***');
-  out = out.replace(/gsk_[A-Za-z0-9_-]{20,}/g, 'gsk_***');
   return out;
 }
 function scrubAuditEntry(entry: SigningAuditEntry): SigningAuditEntry {
@@ -278,7 +272,12 @@ export class SigningGuard {
             writeFileSync(this.config.auditLogPath, '', { mode: 0o600 });
           }
         }
-        appendFileSync(this.config.auditLogPath, line);
+        // mode arg is honoured only when fs creates the file; on
+        // append-to-existing it's a no-op. We pass it for the case
+        // where rotation just wrote the new file but the umask has
+        // since loosened (fresh shells, sudo'd parents, etc.) — belt
+        // and suspenders so audit history is never world-readable.
+        appendFileSync(this.config.auditLogPath, line, { mode: 0o600 });
         this.auditWriteFailed = false;
       } catch (err) {
         if (!this.auditWriteFailed) {

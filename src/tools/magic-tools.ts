@@ -6,7 +6,7 @@
  * devnet uses Pool.1 on FMT (FMTgs…txvj).
  *
  * Categories:
- *   - inspection: `magic inspect`, `magic markets`, `magic portfolio`, `magic delegation`
+ *   - inspection: `magic markets`, `magic portfolio`, `magic delegation`, `magic doctor`
  *   - lifecycle:  `magic status`, `setup`, `magic deposit`, `faucet`
  *   - trading:    `magic open`, `magic close`, `magic add-collateral`, `magic remove-collateral`
  *   - sessions:   `magic session start|stop|status` (P3 — wired in next pass)
@@ -172,7 +172,17 @@ export function buildMagicClient(context: ToolContext): MagicTradeClient {
   // a separate hook.
   void import('../core/state-reconciliation.js')
     .then((m) => m.getReconciler().setClient(client))
-    .catch(() => { /* best-effort */ });
+    .catch(async (err) => {
+      // A silent reconciler failure means the periodic chain-truth
+      // sync isn't running and the user has no idea — they'd see
+      // staleness only when a position diverged from chain. Log
+      // it so the failure is observable in `~/.magic/logs/*.log`
+      // and any debug session can spot it immediately.
+      try {
+        const { getLogger } = await import('../utils/logger.js');
+        getLogger().warn('magic-tools', `reconciler.setClient failed: ${err instanceof Error ? err.message : String(err)}`);
+      } catch { /* logger unavailable */ }
+    });
   return client;
 }
 
@@ -651,7 +661,7 @@ export const magicDeposit: ToolDefinition = {
       }
       const resolved = client.poolConfig.custodies.find((c) => c.mintKey.equals(mintPk));
       if (!resolved) {
-        return { success: false, message: `Mint ${mintPk.toBase58()} is not a custody in Pool.0. Run \`inspect\` to see supported tokens.` };
+        return { success: false, message: `Mint ${mintPk.toBase58()} is not a custody in Pool.0. Run \`markets\` to see supported tokens.` };
       }
       decimals = resolved.decimals;
       symbol = resolved.symbol;
@@ -2100,14 +2110,16 @@ export const magicCancelLimit: ToolDefinition = {
     const client = buildMagicClient(context);
     const r = await client.cancelLimit(params.market as string, params.side as TradeSide, params.orderId as number);
     const sym = String(params.market).toUpperCase();
-    const sideStr = String(params.side).toUpperCase();
-    const sideColor = params.side === 'long' ? c.long : c.short;
+    const sideStr = String(params.side).toLowerCase();
     return {
       success: true,
       message: renderCard({
         status: 'Limit Cancelled',
         tone: 'warn',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}  ${c.muted(`#${params.orderId}`)}`,
+        // Same header style as the other 6 trade verbs — ensures
+        // visual parity across the lifecycle (limit → cancel-limit
+        // both share the same first row).
+        subtitle: `${marketHeader(sym, sideStr)}  ${c.muted(`#${params.orderId}`)}`,
         columns: 1,
         rows: [
           { label: 'Order #', value: c.primary(String(params.orderId)) },
@@ -2205,7 +2217,8 @@ export const magicLiquidate: ToolDefinition = {
       params.side as TradeSide,
     );
     const sym = String(params.market).toUpperCase();
-    const sideStr = String(params.side).toUpperCase();
+    const sideStr = String(params.side).toLowerCase();
+    const sideStrUpper = String(params.side).toUpperCase();
     const sideColor = params.side === 'long' ? c.long : c.short;
     const owner = String(params.positionOwner);
     return {
@@ -2213,12 +2226,13 @@ export const magicLiquidate: ToolDefinition = {
       message: renderCard({
         status: 'Liquidation Sent',
         tone: 'warn',
-        subtitle: `${c.primary.bold(sym)}  ${sideColor.bold(sideStr)}`,
+        // Same header style as the other 6 trade verbs.
+        subtitle: marketHeader(sym, sideStr),
         columns: 1,
         rows: [
           { label: 'Owner',  value: c.primary(`${owner.slice(0, 8)}…${owner.slice(-4)}`) },
           { label: 'Market', value: c.primary(sym) },
-          { label: 'Side',   value: sideColor.bold(sideStr) },
+          { label: 'Side',   value: sideColor.bold(sideStrUpper) },
         ],
         url: solscanTx(r.txSignature, client.network),
       }),
@@ -2266,7 +2280,11 @@ export const magicTriggerOrder: ToolDefinition = {
       success: true,
       message: renderCard({
         status: `${label} Set`,
-        tone: params.isStopLoss ? 'warn' : 'open',
+        // Both TP and SL are SUCCESSFUL placements of a defensive
+        // order — same positive tone for both. The earlier asymmetry
+        // (TP=open / SL=warn) implied SL placement was a problem,
+        // when in fact placing an SL is the safer action of the two.
+        tone: 'open',
         subtitle: marketHeader(market, sideStr),
         columns: 1,
         rows: [
