@@ -102,10 +102,12 @@ async function main(): Promise<void> {
   // is more than one endpoint. Surfaces a one-line notice on the REPL when a
   // switch happens; trades themselves go through the live `connection` getter
   // so they see the new endpoint without further plumbing.
-  rpcManager.setFailoverHandler((from, to, reason) => {
-    process.stdout.write(
-      `\n${chalk.yellow('  ⚠ RPC failover')} ${c.muted(`${from.label} → ${to.label}`)} ${c.faint(`(${reason})`)}\n`,
-    );
+  rpcManager.setFailoverHandler(async (from, to, reason) => {
+    // Route through the REPL-safe writer so the banner doesn't corrupt the
+    // line the user is typing on. Imported lazily so this entry-point file
+    // doesn't pull readline state before MagicTerminal owns it.
+    const { replSafeWrite } = await import('./cli/repl-write.js');
+    replSafeWrite(`${chalk.yellow('  ⚠ RPC failover')} ${c.muted(`${from.label} → ${to.label}`)} ${c.faint(`(${reason})`)}`);
   });
   rpcManager.startHealthMonitor();
 

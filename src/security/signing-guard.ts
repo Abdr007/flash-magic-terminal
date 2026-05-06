@@ -58,7 +58,10 @@ export interface SigningAuditEntry {
     | 'liquidate'
     | 'deposit'
     | 'withdraw'
-    | 'settle';
+    | 'settle'
+    | 'init_udl'
+    | 'init_basket'
+    | 'delegate_basket';
   market?: string;
   side?: string;
   collateral?: number;

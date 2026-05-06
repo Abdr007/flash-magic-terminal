@@ -190,19 +190,72 @@ function fuzzySide(tok: string): string | null {
   return null;
 }
 
-function fuzzyMarket(tok: string): string | null {
+/**
+ * Result of a fuzzy market lookup.
+ *  - `match`   — exactly one candidate, ready to use.
+ *  - `ambiguous` — two or more candidates at the same minimum distance;
+ *    caller MUST refuse the trade and ask the user to disambiguate. The
+ *    array is sorted alphabetically and capped at 5 for readable error.
+ *  - `null`    — no candidate found.
+ *
+ * The previous version silently picked the first hit, which was a real bug:
+ * with two markets at distance ≤ 2 from a typo, the user could end up
+ * routing a trade to the wrong asset. With auto-confirm on, there's no
+ * preview step to catch it.
+ */
+type FuzzyMatch = { kind: 'match'; symbol: string } | { kind: 'ambiguous'; candidates: string[] } | null;
+
+function fuzzyMarketDetailed(tok: string): FuzzyMatch {
   const direct = resolveMarket(tok);
-  if (isKnownMarket(direct)) return direct;
+  if (isKnownMarket(direct)) return { kind: 'match', symbol: direct };
+
+  // Collect every candidate with its edit distance, then return the one
+  // with the smallest distance — but ONLY if it's unambiguous (i.e. no
+  // other candidate at the same distance).
+  const hits: Array<{ symbol: string; distance: number }> = [];
   for (const m of knownMarkets()) {
     const max = m.length <= 3 ? 1 : 2;
-    if (editDistance(tok, m.toLowerCase()) <= max) return m;
+    const d = editDistance(tok, m.toLowerCase());
+    if (d <= max) hits.push({ symbol: m, distance: d });
   }
   if (_aliasMap) {
     for (const [alias, sym] of _aliasMap.entries()) {
-      if (editDistance(tok, alias) <= 1) return sym;
+      const d = editDistance(tok, alias);
+      if (d <= 1 && !hits.some((h) => h.symbol === sym)) {
+        hits.push({ symbol: sym, distance: d });
+      }
     }
   }
-  return null;
+  if (hits.length === 0) return null;
+  hits.sort((a, b) => a.distance - b.distance);
+  const minDist = hits[0].distance;
+  const tied = hits.filter((h) => h.distance === minDist);
+  if (tied.length === 1) return { kind: 'match', symbol: tied[0].symbol };
+  // Multiple candidates at the same minimum distance — refuse.
+  const candidates = Array.from(new Set(tied.map((h) => h.symbol))).sort().slice(0, 5);
+  return { kind: 'ambiguous', candidates };
+}
+
+function fuzzyMarket(tok: string): string | null {
+  const r = fuzzyMarketDetailed(tok);
+  return r && r.kind === 'match' ? r.symbol : null;
+}
+
+/**
+ * Used by trade-routing call sites that need to surface ambiguity to the
+ * user. Returns null if no candidate exists, throws an Error with a
+ * disambiguation hint if multiple candidates tie.
+ */
+export function resolveMarketStrict(tok: string): string | null {
+  const r = fuzzyMarketDetailed(tok);
+  if (!r) return null;
+  if (r.kind === 'ambiguous') {
+    throw new Error(
+      `'${tok}' could mean any of: ${r.candidates.join(', ')}. ` +
+      `Type the full ticker to disambiguate.`,
+    );
+  }
+  return r.symbol;
 }
 
 function fuzzyCorrect(input: string): string {
@@ -350,8 +403,11 @@ function flexParseOpen(input: string): ParsedCommand | null {
   if (!body) return null;
   let market = resolveMarket(body);
   if (!isKnownMarket(market)) {
-    const fz = fuzzyMarket(body);
-    if (fz) market = fz;
+    // Use the strict resolver — if the typo could match more than one
+    // ticker, throw a disambiguation error rather than silently picking.
+    // Routing a trade to the wrong asset would be a real money-loss bug.
+    const strict = resolveMarketStrict(body);
+    if (strict) market = strict;
     else return null;
   }
 

@@ -28,6 +28,8 @@ import { recordMagicAction } from './magic-session-stats.js';
 import { homedir } from 'os';
 import { join } from 'path';
 import { stopMagicAlerts } from '../monitor/magic-alerts.js';
+import { isKilled } from '../security/kill-switch.js';
+import { bindReadline, unbindReadline } from './repl-write.js';
 
 // ─── Symbol resolution from PoolConfig ────────────────────────────────────────
 
@@ -444,7 +446,16 @@ function parseCommand(line: string, config: MagicConfig): ParsedCommand | null {
   // First try the v1-style flexible interpreter — handles natural-language
   // forms like "yo open a sol long for 10 usd at 2x", number words, fuzzy
   // typo correction, free-word-order, partial close with %/$, etc.
-  const flex = interpretCommand(line, config);
+  // Throws on ambiguous fuzzy match (e.g. typo within distance 2 of two
+  // tickers); we re-throw so handle() can render a friendly disambiguation
+  // hint instead of routing the trade to the wrong asset.
+  let flex: ParsedCommand | null;
+  try {
+    flex = interpretCommand(line, config);
+  } catch (err) {
+    if (/disambiguate/i.test((err as Error).message)) throw err;
+    flex = null;
+  }
   if (flex) return flex;
 
   const trimmed = line.trim().replace(/^magic\s+/i, ''); // tolerate `magic <verb>` prefix
@@ -643,10 +654,23 @@ export class MagicTerminal {
       prompt: this.makePrompt(),
       terminal: true,
     });
+    // Register the readline interface so background tickers (RPC failover
+    // banner, ER tx post-confirm warnings, alert dispatches) can write
+    // without corrupting the prompt the user is typing on.
+    bindReadline(this.rl);
   }
 
   private makePrompt(): string {
-    return `${c.teal.bold('flash')} ${c.muted('›')} `;
+    // Surface the kill-switch in the prompt so the user is reminded every
+    // line that signing is currently disabled — no chance of typing
+    // `open SOL ...`, hitting enter, then realising halfway through the
+    // wait that nothing is going to land. `isKilled()` is a single existsSync
+    // call, well within any prompt-rendering budget.
+    let killBadge = '';
+    try {
+      if (isKilled()) killBadge = `${c.short.bold('●KILL ')}`;
+    } catch { /* no badge */ }
+    return `${killBadge}${c.teal.bold('flash')} ${c.muted('›')} `;
   }
 
   /**
@@ -892,6 +916,34 @@ export class MagicTerminal {
       return;
     }
 
+    // Persistent kill-switch — refuses every signing path until cleared.
+    // Survives process restarts (~/.magic/disabled flag file).
+    if (lower === 'kill' || lower.startsWith('kill ')) {
+      const reason = line.slice(4).trim();
+      const { killSwitchOn } = await import('../security/kill-switch.js');
+      killSwitchOn(reason);
+      process.stdout.write(
+        `  ${c.warn('●')} ${c.short.bold('SIGNING DISABLED')}` +
+        (reason ? ` — ${c.muted(reason)}` : '') +
+        `\n  ${c.muted('run')} ${c.teal.bold('resume')} ${c.muted("to re-enable")}\n`,
+      );
+      // Refresh the prompt so the badge appears on the next line without restart.
+      this.rl.setPrompt(this.makePrompt());
+      return;
+    }
+    if (lower === 'resume' || lower === 'unkill') {
+      const { killSwitchState, killSwitchOff } = await import('../security/kill-switch.js');
+      const before = killSwitchState();
+      if (!before.active) {
+        process.stdout.write(`  ${c.muted('signing was already enabled')}\n`);
+        return;
+      }
+      killSwitchOff();
+      process.stdout.write(`  ${c.long('●')} ${c.teal.bold('signing re-enabled')}\n`);
+      this.rl.setPrompt(this.makePrompt());
+      return;
+    }
+
     // Live market monitor — TUI mode owns stdin while it runs.
     // Verb-only intercept here (NOT in parseCommand) because the TUI needs
     // direct readline access; routing it through the engine would lose `rl`.
@@ -904,7 +956,17 @@ export class MagicTerminal {
       return;
     }
 
-    const parsed = parseCommand(line, this.config);
+    let parsed: ParsedCommand | null;
+    try {
+      parsed = parseCommand(line, this.config);
+    } catch (err) {
+      // Ambiguous fuzzy match — show the candidates so the user can retype
+      // unambiguously. Better to refuse than to route a trade to the wrong
+      // asset.
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stdout.write(`${chalk.red('ambiguous: ')}${msg}\n`);
+      return;
+    }
     if (!parsed) {
       process.stdout.write(`${chalk.red('unknown command: ')}${line}\n${c.muted("type 'help' to see commands")}\n`);
       return;
@@ -1261,6 +1323,7 @@ export class MagicTerminal {
 
   /** Tear down all background timers + cached clients. */
   async shutdown(): Promise<void> {
+    try { unbindReadline(); } catch { /* ignore */ }
     try { this.rl.close(); } catch { /* ignore */ }
     try { stopMagicAlerts(); } catch { /* ignore */ }
     try { (await import('../network/rpc-manager.js')).getRpcManager()?.stopHealthMonitor(); } catch { /* ignore */ }

@@ -51,7 +51,8 @@ import {
   CollateralResult,
 } from '../types/index.js';
 import { validateInstructionPrograms } from '../security/validate-programs.js';
-import { getSigningGuard } from '../security/signing-guard.js';
+import { getSigningGuard, type SigningAuditEntry } from '../security/signing-guard.js';
+import { assertNotKilled } from '../security/kill-switch.js';
 import { getLogger } from '../utils/logger.js';
 import { mapSdkError } from './sdk-errors.js';
 
@@ -2057,6 +2058,9 @@ export class MagicTradeClient {
     additionalSigners: Signer[],
     context: string,
   ): Promise<string> {
+    // Persistent kill-switch — checked first so a panicked user has the
+    // shortest possible path to halting all signing.
+    assertNotKilled();
     // Hot-path optimization: if every program in this ix list has been
     // validated already (we built them all from the same SDK + PoolConfig),
     // skip the per-tx whitelist scan. Saves a few ms per trade.
@@ -2211,7 +2215,13 @@ export class MagicTradeClient {
           const synthErr = new Error(`tx failed: ${JSON.stringify(tx.meta.err)}`);
           (synthErr as unknown as { logs: string[] }).logs = logs;
           const friendly = mapSdkError(synthErr, context);
-          try { process.stdout.write(`\n  ⚠ Trade ${sig.slice(0, 6)}…${sig.slice(-4)} did NOT land: ${friendly}\n`); } catch { /* stdout closed */ }
+          // Route through the REPL-safe writer so the warning doesn't
+          // corrupt a prompt the user may be typing on. Try lazily; on
+          // shutdown the import may fail or stdout may be closed — drop.
+          try {
+            const { replSafeWrite } = await import('../cli/repl-write.js');
+            replSafeWrite(`  ⚠ Trade ${sig.slice(0, 6)}…${sig.slice(-4)} did NOT land: ${friendly}`);
+          } catch { /* stdout closed or shutting down */ }
           log.warn('magic-client', `[${context}] ${sig} on-chain error: ${friendly}`);
         } else if (tx.meta?.err) {
           log.debug('magic-client', `[${context}] ${sig} status err (likely ER false-positive): ${JSON.stringify(tx.meta.err)}`);
@@ -2231,19 +2241,61 @@ export class MagicTradeClient {
     additionalSigners: Signer[],
     context: string,
   ): Promise<string> {
+    // Persistent kill-switch — checked first.
+    assertNotKilled();
     validateInstructionPrograms(ixs, context);
     if (!this.verifyOwnerKeypair()) {
       throw new Error('[magic-mode] owner keypair integrity check failed — refusing to sign');
     }
+
+    // Rate-limit + audit gate. L1 paths (init UDL / basket / delegate /
+    // deposit / withdraw / settle) previously bypassed this — only ER trade
+    // paths were guarded. A runaway deposit/withdraw loop could thrash L1
+    // and never appear in the audit log.
+    const guard = getSigningGuard();
+    const auditType = inferL1AuditType(context);
+    const rate = guard.checkRateLimit();
+    if (!rate.allowed) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: auditType,
+        walletAddress: this.walletAddress,
+        result: 'rate_limited',
+        reason: `${context}: ${rate.reason}`,
+      });
+      throw new Error(rate.reason);
+    }
+
     const tx = new Transaction();
     for (const ix of ixs) tx.add(ix);
     const signers: Signer[] = [this.wallet, ...additionalSigners];
     // Public mainnet RPCs reject `simulateTransaction` ("preflight check is not supported"),
     // so skip preflight on mainnet. Devnet RPCs allow it; keep it on for cheaper feedback.
-    return sendAndConfirmTransaction(this.l1Connection, tx, signers, {
-      commitment: 'confirmed',
-      skipPreflight: this.network === 'mainnet-beta',
-    });
+    try {
+      const sig = await sendAndConfirmTransaction(this.l1Connection, tx, signers, {
+        commitment: 'confirmed',
+        skipPreflight: this.network === 'mainnet-beta',
+      });
+      guard.recordSigning();
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: auditType,
+        walletAddress: this.walletAddress,
+        result: 'confirmed',
+        txSignature: sig,
+        reason: context,
+      });
+      return sig;
+    } catch (err) {
+      guard.logAudit({
+        timestamp: new Date().toISOString(),
+        type: auditType,
+        walletAddress: this.walletAddress,
+        result: 'failed',
+        reason: `${context}: ${(err as Error).message}`,
+      });
+      throw err;
+    }
   }
 
   /**
@@ -2485,6 +2537,22 @@ export class MagicTradeClient {
       };
     });
   }
+}
+
+/**
+ * Map an L1 ix-bundle context string to the SigningAuditEntry.type. Keeps
+ * forensic granularity (separate "init_udl" vs "init_basket" vs "delegate")
+ * without forcing every L1 caller to plumb its own audit-type field.
+ */
+function inferL1AuditType(context: string): SigningAuditEntry['type'] {
+  if (context.includes('initUDL')) return 'init_udl';
+  if (context.includes('initBasket')) return 'init_basket';
+  if (context.includes('delegateBasket')) return 'delegate_basket';
+  if (context.includes('deposit')) return 'deposit';
+  if (context.includes('Withdraw') || context.includes('withdraw')) return 'withdraw';
+  if (context.includes('settle') || context.includes('Settle')) return 'settle';
+  // Fallback — better than throwing; "deposit" is the closest semantic neutral.
+  return 'deposit';
 }
 
 /**

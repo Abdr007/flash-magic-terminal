@@ -11,7 +11,7 @@
  * journal can never grow without bound and `readFileSync` can never spike RSS.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { homedir } from 'os';
 
@@ -20,7 +20,14 @@ const LOG_PATH = join(homedir(), '.magic', 'magic-history.jsonl');
 // If the new path doesn't exist but the legacy one does, move it in-place so users
 // don't lose their journal across the path consolidation.
 const LEGACY_PATH = join(homedir(), '.flash', 'magic-history.jsonl');
+const ROTATION_LOCK = LOG_PATH + '.rotate.lock';
 const MAX_HISTORY_BYTES = 10 * 1024 * 1024;
+// PIPE_BUF on Linux is 4096 bytes — POSIX guarantees O_APPEND writes up to
+// this size are atomic across processes. We cap each line well under this so
+// concurrent CLI sessions can't interleave a single entry's bytes.
+const MAX_LINE_BYTES = 2048;
+// Per-field cap to keep the line small even with verbose error reasons.
+const MAX_FIELD_CHARS = 256;
 
 export interface MagicTradeEntry {
   ts: string; // ISO timestamp
@@ -61,24 +68,82 @@ function ensure(): void {
   }
 }
 
+/**
+ * Rotate atomically across multiple processes. The first process to
+ * successfully `open(O_CREAT|O_EXCL)` the lock file wins the rotation; all
+ * other concurrent processes skip rotation this round and pick it up on
+ * their next call. If the lock file is left behind by a crashed process,
+ * its mtime is used to detect staleness — anything older than 60 s is
+ * assumed dead and reclaimed.
+ */
 function rotateIfLarge(): void {
   try {
     if (!existsSync(LOG_PATH)) return;
     const size = statSync(LOG_PATH).size;
     if (size <= MAX_HISTORY_BYTES) return;
-    const oldPath = LOG_PATH + '.old';
-    try { renameSync(LOG_PATH, oldPath); } catch { /* fallthrough */ }
-    writeFileSync(LOG_PATH, '', { mode: 0o600 });
+
+    // Reclaim a stale lock so a crashed process can't permanently block rotation.
+    if (existsSync(ROTATION_LOCK)) {
+      try {
+        const lockAge = Date.now() - statSync(ROTATION_LOCK).mtimeMs;
+        if (lockAge > 60_000) unlinkSync(ROTATION_LOCK);
+      } catch { /* ignore */ }
+    }
+
+    let lockFd: number | null = null;
+    try {
+      // O_EXCL fails if the file already exists — atomic test-and-set.
+      // 0o600 so only the owner can hold it.
+      lockFd = openSync(ROTATION_LOCK, 'wx', 0o600);
+    } catch {
+      // Another process holds the lock; skip rotation this round.
+      return;
+    }
+    try {
+      const oldPath = LOG_PATH + '.old';
+      try { renameSync(LOG_PATH, oldPath); } catch { /* fallthrough */ }
+      writeFileSync(LOG_PATH, '', { mode: 0o600 });
+    } finally {
+      try { closeSync(lockFd); } catch { /* ignore */ }
+      try { unlinkSync(ROTATION_LOCK); } catch { /* ignore */ }
+    }
   } catch {
     // best-effort — never block trading on a rotation hiccup
   }
+}
+
+/**
+ * Cap any string field to MAX_FIELD_CHARS so a verbose SDK error reason
+ * can't push the JSON line past PIPE_BUF and break atomicity guarantees
+ * across concurrent CLI processes.
+ */
+function truncateForJournal(entry: MagicTradeEntry): MagicTradeEntry {
+  const out = { ...entry } as unknown as Record<string, unknown>;
+  for (const key of Object.keys(out)) {
+    const v = out[key];
+    if (typeof v === 'string' && v.length > MAX_FIELD_CHARS) {
+      out[key] = v.slice(0, MAX_FIELD_CHARS - 1) + '…';
+    }
+  }
+  return out as unknown as MagicTradeEntry;
 }
 
 export function recordMagicTrade(entry: MagicTradeEntry): void {
   try {
     ensure();
     rotateIfLarge();
-    appendFileSync(LOG_PATH, JSON.stringify(entry) + '\n', { mode: 0o600 });
+    let line = JSON.stringify(truncateForJournal(entry)) + '\n';
+    // Final defense: if the JSON still exceeds MAX_LINE_BYTES (e.g. very
+    // long market name or many fields), truncate the whole line and drop a
+    // marker so a reader can see it was cut. We keep enough for the JSON
+    // closing brace and newline so downstream parsers can still split lines.
+    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
+      const head = line.slice(0, MAX_LINE_BYTES - 16);
+      line = head + '"...":"trim"}\n';
+    }
+    // appendFileSync uses O_APPEND; POSIX guarantees atomicity up to
+    // PIPE_BUF (4096 bytes) on regular files for concurrent appenders.
+    appendFileSync(LOG_PATH, line, { mode: 0o600 });
   } catch {
     // best-effort — don't crash on log failure
   }
