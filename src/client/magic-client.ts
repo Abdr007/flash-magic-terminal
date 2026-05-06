@@ -1803,6 +1803,12 @@ export class MagicTradeClient {
       });
       await this.sendL1Ixs(requestResult.instructions, requestResult.additionalSigners, `magic.settleRequest.${custodySymbol}`);
 
+      // Composite op: the user's `settle` triggers BOTH the L1 request and
+      // the ER process leg. Without this wait, the second leg hits the
+      // inter-trade rate-limit gate and the user sees "rate limited" even
+      // though their settlement request already landed.
+      await getSigningGuard().waitForRateLimit();
+
       // Step 2 — ER: process the receipt, drain the basket
       const processResult = await this.sdk.processCustodySettlementEr(custodySymbol, this.poolConfig);
       return await this.sendErIxs(processResult.instructions, processResult.additionalSigners, `magic.settleProcess.${custodySymbol}`);
@@ -1904,6 +1910,13 @@ export class MagicTradeClient {
         bundleSettle,
       );
       const requestSig = await this.sendL1Ixs(reqResult.instructions, reqResult.additionalSigners, 'magic.requestWithdraw');
+      // Composite operation: request + execute is ONE user-initiated withdraw.
+      // The rate-limit gate inside sendL1Ixs fires between the two steps and
+      // would refuse the second leg (the user's funds would already have
+      // moved on the first leg, but they'd see "rate limited" with no
+      // settle sig — confusing). Wait out the inter-trade cooldown here so
+      // the second leg passes the gate cleanly.
+      await getSigningGuard().waitForRateLimit();
       const settleResult = await this.sdk.executeWithdrawalBaseChain(tokenMint, this.poolConfig, bundleSettle);
       const settleSig = await this.sendL1Ixs(settleResult.instructions, settleResult.additionalSigners, 'magic.executeWithdraw');
       return { requestSig, settleSig };

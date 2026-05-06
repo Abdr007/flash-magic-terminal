@@ -597,6 +597,12 @@ export const magicSetup: ToolDefinition = {
     }
     steps.push(`preflight ok (L1 SOL: ${pre.l1SolBalance.toFixed(4)})`);
 
+    // Composite op — three sequential L1 sends. Wait out the inter-trade
+    // rate-limit cooldown between each leg so the second/third don't get
+    // refused with "rate limited" mid-setup.
+    const { getSigningGuard } = await import('../security/signing-guard.js');
+    const guard = getSigningGuard();
+
     try {
       const udlSig = await client.initializeUserDepositLedger();
       steps.push(udlSig === 'already_initialised' ? '✓ UserDepositLedger: already initialised' : `✓ UserDepositLedger initialised: ${udlSig}`);
@@ -604,12 +610,16 @@ export const magicSetup: ToolDefinition = {
       steps.push(`✗ initializeUserDepositLedger: ${formatAnchorError(err)}`);
     }
 
+    await guard.waitForRateLimit();
+
     try {
       const basketSig = await client.initializeBasket();
       steps.push(basketSig === 'already_initialised' ? '✓ Basket: already initialised' : `✓ Basket initialised: ${basketSig}`);
     } catch (err) {
       steps.push(`✗ initializeBasket: ${formatAnchorError(err)}`);
     }
+
+    await guard.waitForRateLimit();
 
     try {
       const del = await client.getDelegationStatus();
