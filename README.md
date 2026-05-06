@@ -1,6 +1,6 @@
 <div align="center">
 
-```
+<pre>
    ███████╗██╗      █████╗ ███████╗██╗  ██╗
    ██╔════╝██║     ██╔══██╗██╔════╝██║  ██║
    █████╗  ██║     ███████║███████╗███████║
@@ -8,7 +8,7 @@
    ██║     ███████╗██║  ██║███████║██║  ██║
    ╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
               MAGIC  ·  TERMINAL
-```
+</pre>
 
 # **`flash-magic-terminal`**
 
@@ -37,7 +37,7 @@
 ---
 
 ```bash
-brew tap Abdr007/flash-magic && brew install flash-magic
+npm install -g flash-magic-terminal
 magic init    # one-prompt setup wizard
 magic         # ready to trade
 ```
@@ -97,8 +97,8 @@ If any of those are dealbreakers, you want a different tool.
 
 | Platform | Command |
 |---|---|
-| **macOS** | `brew tap Abdr007/flash-magic && brew install flash-magic` |
-| **Linux / macOS / WSL** | `npm install -g flash-magic-terminal` |
+| **Any platform** (Linux / macOS / WSL · Node 22+) | `npm install -g flash-magic-terminal` |
+| **macOS** (Homebrew) | `brew tap Abdr007/flash-magic && brew install flash-magic` |
 | **GitHub Packages** (org-internal) | `npm install -g @abdr007/flash-magic-terminal --registry=https://npm.pkg.github.com` |
 | **One-shot (no install)** | `npx flash-magic-terminal --help` |
 
