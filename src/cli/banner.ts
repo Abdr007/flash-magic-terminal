@@ -9,7 +9,7 @@
 import figlet from 'figlet';
 import gradient from 'gradient-string';
 import { createRequire } from 'module';
-import { c, BRAND, DIAMOND } from './magic-theme.js';
+import { c, BRAND, DIAMOND, BRAND_NAME_UPPER } from './magic-theme.js';
 
 const require = createRequire(import.meta.url);
 let BANNER_VERSION = '0.1.0';
@@ -77,7 +77,7 @@ export function renderHero(): string {
   }
   lines.push('');
   lines.push(
-    `   ${DIAMOND}  ${c.teal.bold('MAGIC TERMINAL')}  ${c.muted(`v${BANNER_VERSION}`)}` +
+    `   ${DIAMOND}  ${c.teal.bold(BRAND_NAME_UPPER)}  ${c.muted(`v${BANNER_VERSION}`)}` +
       `            ${c.muted('sub-second perpetuals on MagicBlock ER')}`,
   );
   lines.push('');

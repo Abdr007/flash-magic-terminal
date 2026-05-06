@@ -22,11 +22,13 @@ for (const e of (idl as { errors?: IdlError[] }).errors ?? []) {
 
 // Anchor framework errors we care about.
 const ANCHOR_ERRORS: Record<number, { name: string; hint?: string }> = {
-  3012: {
-    name: 'AccountNotInitialized',
-    hint:
-      'On-chain account not initialized. Run `setup` to create your basket + user-deposit-ledger, ' +
-      'then `deposit USDC <amount>` to fund the vault before trading.',
+  3001: {
+    name: 'InstructionFallbackNotFound',
+    hint: 'SDK sent an instruction the program does not recognize — likely an SDK / IDL version mismatch. Try `npm update @flash_trade/magic-trade-client`.',
+  },
+  3002: {
+    name: 'InstructionDidNotDeserialize',
+    hint: 'Instruction args did not deserialize. Usually an SDK version mismatch with the on-chain IDL.',
   },
   3007: {
     name: 'AccountOwnedByWrongProgram',
@@ -37,7 +39,109 @@ const ANCHOR_ERRORS: Record<number, { name: string; hint?: string }> = {
       'across multiple sessions, the pool needs the protocol authority to commit and undelegate ' +
       'the custody on L1 (a user-side action cannot resolve this).',
   },
+  3010: {
+    name: 'AccountDiscriminatorMismatch',
+    hint: 'On-chain account exists but is the wrong type — likely program/IDL drift. Verify program id and SDK version.',
+  },
+  3012: {
+    name: 'AccountNotInitialized',
+    hint:
+      'On-chain account not initialized. Run `setup` to create your basket + user-deposit-ledger, ' +
+      'then `deposit USDC <amount>` to fund the vault before trading.',
+  },
+  3014: {
+    name: 'AccountNotMutable',
+    hint: 'Tried to write to an immutable account — usually a sysvar mistakenly used as writable. SDK bug.',
+  },
   6000: { name: 'CustomError' },
+};
+
+/**
+ * Map IDL error names to user-actionable hints. Only the high-frequency
+ * trading paths get explicit hints; the rest fall through to the IDL's own
+ * `msg` field via mapSdkError, which is already pretty readable.
+ *
+ * Keep these short — single-line, imperative, with the next-step the user
+ * should take. The `{ctx}` is added by the caller.
+ */
+const NAMED_ERROR_HINTS: Record<string, string> = {
+  // Insufficient resources
+  InsufficientAvailableBalance:
+    'Insufficient available basket balance (deposits minus obligations). Run `vault` to see balances; you may need to `settle` pending obligations or `deposit` more USDC.',
+  InsufficientCollateral:
+    'Insufficient collateral for this position. Try a smaller size or higher collateral.',
+  InsufficientBalance:
+    'Insufficient balance. Run `vault` or `wallet tokens` to see what you have, then `deposit` more.',
+  InsufficientCustodyLiquidity:
+    'Pool is out of free liquidity for this market. Try a smaller size or wait for the pool to refill.',
+  InsufficientLockedAmount:
+    'Position has less locked than the operation needs. Reduce the close/decrease size.',
+  InsufficientPositionSize:
+    'Decrease size is larger than the open position. Reduce the size or use `close` for a full close.',
+
+  // Leverage / sizing
+  MaxLeverage: 'Leverage exceeds the market cap. Run `markets` to see per-market leverage limits.',
+  MaxInitLeverage: 'Leverage exceeds the initial-leverage cap for this market. Reduce leverage.',
+  MinLeverage: 'Leverage is below the market minimum (typically 1.1x).',
+  MinInitLeverage: 'Leverage is below the initial-leverage minimum for this market.',
+  MaxPositionSize: 'Position would exceed the market max size. Reduce collateral or leverage.',
+  PositionAmountLimit: 'Position would exceed the market max size. Reduce collateral or leverage.',
+  MinCollateral: 'Collateral is below the market minimum. Add more collateral and retry.',
+  MaxExposure: 'Pool exposure cap reached for this market. Try a smaller size or different market.',
+  CustodyAmountLimit: 'Pool exposure cap reached for this market. Try a smaller size or different market.',
+  ExposureLimitExceeded: 'Per-market exposure cap reached. Try a smaller size or different market.',
+
+  // Slippage / price
+  MaxPriceSlippage: 'Price slippage exceeded; the market moved while submitting. Retry the trade.',
+  StaleOraclePrice: 'Oracle price is stale or invalid. Retry in a few seconds — typically self-recovers.',
+  InvalidOraclePrice: 'Oracle price is invalid. Retry in a few seconds.',
+  InvalidOracleState: 'Oracle is in an invalid state. Retry in a few seconds.',
+  OracleDivergenceTooHigh:
+    'Oracle prices diverged too far between sources — the program is refusing to trade until they reconcile. Retry in a few seconds.',
+  OracleConfidenceTooWide:
+    'Oracle confidence interval is too wide right now (high uncertainty / low liquidity feed). Retry in a few seconds or after the next pyth update.',
+  StaleBackupOraclePrice: 'Backup oracle price is too stale. Retry in a few seconds.',
+
+  // Triggers / limits
+  InvalidStopLossPrice: 'Stop-loss price is on the wrong side of mark for this side. Long SL must be below mark; short SL must be above mark.',
+  InvalidTakeProfitPrice: 'Take-profit price is on the wrong side of mark for this side. Long TP must be above mark; short TP must be below mark.',
+  InvalidLimitPrice: 'Limit price is invalid for this side. Long limit must be below mark; short limit must be above.',
+  InvalidTriggerPrice: 'Trigger price is invalid (typically on the wrong side of mark).',
+  LimitPriceNotMet: 'Limit order condition not met — mark has not crossed your price yet.',
+  TriggerPriceNotMet: 'Trigger order condition not met — mark has not crossed your trigger.',
+  MaxStopLossOrders: 'Reached the max stop-loss orders for this position. `cancel-trigger` an existing one before adding another.',
+  MaxTakeProfitOrders: 'Reached the max take-profit orders for this position. `cancel-trigger` an existing one before adding another.',
+  MaxOpenOrder: 'Reached the open-order limit for this market. `cancel <N>` an existing one before adding another.',
+  MaxOrdersReached: 'Reached the open-order limit. Run `orders` and cancel one before adding another.',
+  OrderNotFound: 'Order id does not exist (or was already cancelled). Run `orders` to see live ids.',
+  InvalidOrderIndex: 'Order index is out of range. Run `orders` to see valid ids.',
+
+  // Pool pauses / mode
+  CloseOnlyMode: 'This market is in close-only mode (typically during deleveraging). Existing positions can be closed; new opens are disabled.',
+  TradeInitDisabled: 'New trades are disabled on this market. Existing positions can still be closed.',
+  TradeMaintDisabled: 'Position maintenance (add/remove collateral, increase) is disabled for this market.',
+  TradeLiquidationDisabled: 'Liquidations are disabled for this market right now.',
+  UserDepositDisabled: 'Deposits are disabled. Wait for the protocol to re-enable.',
+  UserWithdrawDisabled: 'Withdrawals are disabled. Wait for the protocol to re-enable.',
+  LiquidityAddDisabled: 'Adding liquidity is currently disabled.',
+  LiquidityRemoveDisabled: 'Removing liquidity is currently disabled.',
+  InstructionNotAllowed: 'This instruction is not allowed at the moment (protocol paused or wrong context).',
+  MaxUtilization: 'Token utilization limit reached on the pool. Try a smaller size or wait.',
+  MaxDepostsReached: 'Vault has reached its max deposits cap. Wait for outflows or use a smaller deposit.',
+
+  // Deposits / withdrawals lifecycle
+  PendingDepositNotClaimed: "Your previous deposit hasn't been claimed yet. Run `status` then retry shortly.",
+  NoDepositsToClaim: 'Nothing to claim — basket has no pending deposits.',
+  NoWithdrawalPending: 'No withdrawal is pending. Run `withdraw <token> <amount>` to start one.',
+
+  // Auth / config
+  Unauthorized: 'Signer is not the position owner or an authorized delegate.',
+  InvalidAccess: 'Only NFT holders or referred users can trade on this surface (program-side gate).',
+  InvalidValidatorKey: 'ER validator key is invalid — the closest-validator lookup may have failed. Retry once.',
+
+  // Math / sanity
+  MathOverflow: 'Internal math overflow — usually triggered by extreme leverage or near-zero prices. Reduce size or wait.',
+  ExponentMismatch: 'Oracle exponent mismatch between operands — typically a program/IDL drift signal.',
 };
 
 interface ParsedCustom {
@@ -106,36 +210,9 @@ export function mapSdkError(err: unknown, context?: string): string {
     if (parsed.name === 'AccountNotInitialized') {
       return `${ctx}${ANCHOR_ERRORS[3012].hint!}`;
     }
-    if (parsed.name === 'InsufficientAvailableBalance') {
-      return `${ctx}Insufficient available basket balance (deposits minus obligations). ` +
-        `Run \`vault\` to see balances; you may need to \`settle\` pending obligations or \`deposit\` more USDC.`;
-    }
-    if (parsed.name === 'InsufficientCollateral') {
-      return `${ctx}Insufficient collateral for this position. Try a smaller size or higher collateral.`;
-    }
-    if (parsed.name === 'MaxLeverage' || parsed.name === 'MaxInitLeverage') {
-      return `${ctx}Leverage exceeds the market cap. Run \`markets\` to see per-market leverage limits.`;
-    }
-    if (parsed.name === 'MinLeverage') {
-      return `${ctx}Leverage is below the market minimum (typically 1.1x).`;
-    }
-    if (parsed.name === 'MaxPriceSlippage') {
-      return `${ctx}Price slippage exceeded; the market moved while submitting. Retry the trade.`;
-    }
-    if (parsed.name === 'MaxPositionSize' || parsed.name === 'PositionAmountLimit') {
-      return `${ctx}Position would exceed the market's max size. Reduce collateral or leverage.`;
-    }
-    if (parsed.name === 'MaxExposure' || parsed.name === 'CustodyAmountLimit') {
-      return `${ctx}Pool exposure cap reached for this market. Try a smaller size or different market.`;
-    }
-    if (parsed.name === 'StaleOraclePrice' || parsed.name === 'InvalidOraclePrice' || parsed.name === 'InvalidOracleState') {
-      return `${ctx}Oracle price is stale or invalid. Retry in a few seconds — typically self-recovers.`;
-    }
-    if (parsed.name === 'PendingDepositNotClaimed') {
-      return `${ctx}Your previous deposit hasn't been claimed yet. Run \`status\` then retry shortly.`;
-    }
-    if (parsed.name === 'NoDepositsToClaim') {
-      return `${ctx}Nothing to claim — basket has no pending deposits.`;
+    // Named-error hint table — covers ~50 high-frequency program errors.
+    if (parsed.name && NAMED_ERROR_HINTS[parsed.name]) {
+      return `${ctx}${NAMED_ERROR_HINTS[parsed.name]}`;
     }
     if (parsed.hint) return `${ctx}${parsed.hint}`;
     if (parsed.msg) return `${ctx}${parsed.msg} (${parsed.name ?? `code ${parsed.code}`})`;

@@ -61,6 +61,15 @@ export const DIAMOND = c.teal('◆');
 export const ARROW   = c.muted('→');
 export const DOT     = c.muted('·');
 
+// ─── Brand identity ───────────────────────────────────────────────────────────
+// Single source of truth — every banner / header / monitor title goes through
+// this constant so the app never shipped with five different brand strings
+// across one session ("MAGIC TERMINAL" / "FLASH MAGIC" / "Flash Magic" /
+// "FLASH MAGIC TERMINAL" / "Flash Magic Terminal").
+export const BRAND_NAME       = 'Flash Magic Terminal';
+export const BRAND_NAME_UPPER = 'FLASH MAGIC TERMINAL';
+export const BRAND_NAME_SHORT = 'Flash Magic';
+
 // ─── String width helpers ─────────────────────────────────────────────────────
 export function vlen(s: string): number {
   // eslint-disable-next-line no-control-regex
@@ -214,7 +223,7 @@ export function liqDistanceBar(distance: number, width = 12): string {
 
 /** Compact one-line banner used once at startup; the full figlet banner lives in cli/banner.ts. */
 export function magicBanner(): string {
-  const left = `${DIAMOND}  ${c.teal.bold('FLASH MAGIC TERMINAL')}  ${c.muted('v2')}`;
+  const left = `${DIAMOND}  ${c.teal.bold(BRAND_NAME_UPPER)}  ${c.muted('v2')}`;
   const right = c.muted('MagicBlock ER · sub-second confirms');
   const padBetween = INNER - vlen(left) - vlen(right);
   return [

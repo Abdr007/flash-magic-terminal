@@ -64,12 +64,20 @@ export interface OpenPositionResult {
   entryPrice: number;
   liquidationPrice: number;
   sizeUsd: number;
+  /** Open fee in USD (entry-fee component). 0 if unavailable. */
+  feeUsd?: number;
+  /** Lock-token symbol the position holds (USDC for stable longs, SOL/BTC/etc. for native). */
+  lockSymbol?: string;
+  /** True iff the user paid in a token different from the lock token. */
+  swapRequired?: boolean;
 }
 
 export interface ClosePositionResult {
   txSignature: string;
   exitPrice: number;
   pnl: number;
+  /** PnL as a percentage of collateral (positive = profit). */
+  pnlPct?: number;
 }
 
 export interface CollateralResult {

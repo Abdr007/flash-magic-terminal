@@ -14,7 +14,7 @@ import type { Interface } from 'readline';
 import chalk from 'chalk';
 import { Connection, PublicKey } from '@solana/web3.js';
 import { formatUsd, formatPrice, formatPercent } from '../utils/format.js';
-import { c, pad } from './magic-theme.js';
+import { c, pad, BRAND_NAME_SHORT, BRAND_NAME_UPPER } from './magic-theme.js';
 import { TermRenderer } from './term-renderer.js';
 import { MagicTradeClient } from '../client/magic-client.js';
 import { getPythService } from '../data/pyth-prices.js';
@@ -274,9 +274,13 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
 
       const prev = prevPrices.get(s.symbol);
       let priceDirection: 'up' | 'down' | 'flat' = 'flat';
-      if (prev !== undefined) {
-        if (tp.price > prev) priceDirection = 'up';
-        else if (tp.price < prev) priceDirection = 'down';
+      if (prev !== undefined && prev > 0) {
+        // Float-equality direction made every micro-tick (sub-cent jitter)
+        // toggle the green/red color, which read as flicker. Demand at
+        // least 1 ppm of the prior price before flagging direction.
+        const epsilon = prev * 1e-6;
+        if (tp.price > prev + epsilon) priceDirection = 'up';
+        else if (tp.price < prev - epsilon) priceDirection = 'down';
       }
 
       const vLabel = velocityLabel(s.symbol);
@@ -368,11 +372,26 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     // so high-volume markets (ETH, BTC, SOL) surface immediately and dormant
     // ones (TXN, INTC, …) sink. Avoids the "ETH below SPY" anomaly we saw
     // when sorting purely by OI.
+    //
+    // Hysteresis: round each value to its top 2 significant digits before
+    // comparing — gives a natural ~5% deadband at any magnitude. Without
+    // this, two markets within $1k of each other swap rank on every tick
+    // as their volumes update, producing visible row jitter.
+    const bucket = (n: number): number => {
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      const mag = Math.floor(Math.log10(n));
+      const step = Math.pow(10, Math.max(0, mag - 1));
+      return Math.round(n / step) * step;
+    };
     rows.sort((a, b) => {
-      const va = a.volume24hUsd > 0 ? a.volume24hUsd : -1;
-      const vb = b.volume24hUsd > 0 ? b.volume24hUsd : -1;
+      const va = a.volume24hUsd > 0 ? bucket(a.volume24hUsd) : -1;
+      const vb = b.volume24hUsd > 0 ? bucket(b.volume24hUsd) : -1;
       if (va !== vb) return vb - va;
-      return b.totalOi - a.totalOi;
+      const oa = bucket(a.totalOi);
+      const ob = bucket(b.totalOi);
+      if (oa !== ob) return ob - oa;
+      // Final tiebreaker: alphabetical so ties are stable across ticks.
+      return a.symbol.localeCompare(b.symbol);
     });
     return rows;
   };
@@ -449,7 +468,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     // room. The data block is delimited by the muted column-header row above
     // and a blank line / footer below; no top rule needed.
     const lines: string[] = [
-      `  ${c.teal.bold('Flash Magic')}  ${c.faint('·')}  ${c.teal('Market Monitor')}    ${headerRight}`,
+      `  ${c.teal.bold(BRAND_NAME_SHORT)}  ${c.faint('·')}  ${c.teal('Market Monitor')}    ${headerRight}`,
       telemetryLine,
       '',
       hdr,
@@ -557,7 +576,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
   renderer.enterAltScreen();
   altScreenEntered = true;
   renderer.clear();
-  renderer.render(['', `  ${c.teal.bold('FLASH MAGIC — MARKET MONITOR')}`, '', c.faint('  Loading market data via Pyth…'), '']);
+  renderer.render(['', `  ${c.teal.bold(`${BRAND_NAME_UPPER} — MARKET MONITOR`)}`, '', c.faint('  Loading market data via Pyth…'), '']);
 
   // ─── STEP 3: first dataset (block) ────────────────────────────
   let initialRows: MarketRow[];
@@ -582,6 +601,9 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
   // but the inner promise stays alive — and we keep `inFlight` set to it
   // until it actually resolves. That way a hung Pyth/ER call can't spawn a
   // pile of concurrent fetches at 1 Hz.
+  // Track the latest fetched rows so the resize handler (registered below)
+  // can re-render with current data instead of the initial snapshot.
+  let lastRowsForResize: MarketRow[] = initialRows;
   let inFlight: Promise<MarketRow[]> | null = null;
   const interval = setInterval(async () => {
     if (!running || inFlight) return;
@@ -596,6 +618,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       ]);
       if (!running) return;
       const renderStart = performance.now();
+      lastRowsForResize = rows;
       const frame = buildFrame(rows);
       if (renderer.hasChanged(frame)) renderer.render(frame);
       telemetry.renderTimeMs = Math.round(performance.now() - renderStart);
@@ -604,6 +627,22 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
     }
   }, REFRESH_MS);
 
+  // ─── STEP 4b: redraw on terminal resize ───────────────────────
+  // Without this, the layout snaps to whatever rows/cols were live at the
+  // last 1Hz tick — a wider window leaves the right side blank and a
+  // narrower one wraps the header row until the next tick fires.
+  const onResize = () => {
+    if (!running) return;
+    try {
+      // Force a full redraw — clear the renderer's last-frame cache so the
+      // next render() doesn't short-circuit on hasChanged.
+      renderer.reset();
+      renderer.enterAltScreen();
+      renderer.render(buildFrame(lastRowsForResize));
+    } catch { /* best-effort */ }
+  };
+  process.stdout.on('resize', onResize);
+
   // ─── STEP 5: exit on 'q' / Ctrl-C ─────────────────────────────
   await new Promise<void>((resolve) => {
     let exited = false;
@@ -611,6 +650,7 @@ export async function runV2MarketMonitor(deps: MonitorDeps, filter?: string): Pr
       if (exited) return;
       exited = true;
       process.removeListener('uncaughtException', onUncaught);
+      process.stdout.removeListener('resize', onResize);
       process.stdin.removeListener('data', onKey);
       process.stdin.removeListener('error', onStdinError);
       process.stdin.removeListener('end', onStdinEnd);

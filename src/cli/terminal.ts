@@ -23,7 +23,7 @@ import { initSigningGuard } from '../security/signing-guard.js';
 import { initLogger, getLogger, LogLevel } from '../utils/logger.js';
 import { renderSession } from './banner.js';
 import { interpretCommand, configureSymbols } from './interpreter.js';
-import { c, latencyPill } from './magic-theme.js';
+import { c, latencyPill, BRAND_NAME_UPPER } from './magic-theme.js';
 import { recordMagicAction } from './magic-session-stats.js';
 import { homedir } from 'os';
 import { join } from 'path';
@@ -202,6 +202,42 @@ const VERB_ALIASES: Record<string, string> = {
 interface ParsedCommand {
   alias: string;
   params: Record<string, unknown>;
+}
+
+/**
+ * Tiny Levenshtein for "did you mean" hints. Only used when the user mistypes
+ * a verb — quality over speed; the candidate set is bounded (~30 entries).
+ */
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  if (Math.abs(a.length - b.length) > 3) return 4;
+  const m: number[][] = [];
+  for (let i = 0; i <= a.length; i++) m[i] = [i];
+  for (let j = 0; j <= b.length; j++) m[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      m[i][j] = Math.min(m[i - 1][j] + 1, m[i][j - 1] + 1, m[i - 1][j - 1] + cost);
+    }
+  }
+  return m[a.length][b.length];
+}
+
+/** Closest known verb (alias or canonical) to a typo, or null if too far. */
+function nearestVerb(input: string): string | null {
+  const candidates = new Set<string>([
+    ...Object.keys(VERB_ALIASES),
+    'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
+    'kill', 'resume',
+  ]);
+  let best: { verb: string; d: number } | null = null;
+  for (const v of candidates) {
+    const d = editDistance(input, v);
+    if (d <= 2 && (!best || d < best.d)) best = { verb: v, d };
+  }
+  return best?.verb ?? null;
 }
 
 /**
@@ -610,7 +646,7 @@ const HELP_GROUPS: HelpGroup[] = [
 function renderHelp(_engine: ToolEngine): string {
   const lines: string[] = [];
   lines.push('');
-  lines.push(`  ${c.teal.bold('FLASH MAGIC TERMINAL')}  ${c.muted('— Command Reference')}`);
+  lines.push(`  ${c.teal.bold(BRAND_NAME_UPPER)}  ${c.muted('— Command Reference')}`);
   lines.push(`  ${c.faint('━'.repeat(72))}`);
   lines.push('');
 
@@ -653,6 +689,24 @@ export class MagicTerminal {
       output: process.stdout,
       prompt: this.makePrompt(),
       terminal: true,
+      // Tab completion for verbs. Only completes the first token; once the
+      // user is past the verb we don't second-guess what asset / amount they
+      // want. Returns the full candidate set on empty input so `tab` shows
+      // every available verb.
+      completer: (line: string): [string[], string] => {
+        const trimmed = line.trimStart();
+        // Don't complete past the first space — the rest is verb-specific args.
+        if (trimmed.includes(' ')) return [[], line];
+        const verbs = new Set<string>([
+          ...Object.keys(VERB_ALIASES),
+          'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
+          'kill', 'resume',
+        ]);
+        const matches = Array.from(verbs)
+          .filter((v) => v.startsWith(trimmed.toLowerCase()))
+          .sort();
+        return [matches, trimmed];
+      },
     });
     // Register the readline interface so background tickers (RPC failover
     // banner, ER tx post-confirm warnings, alert dispatches) can write
@@ -890,6 +944,30 @@ export class MagicTerminal {
       process.stdout.write(renderHelp(this.engine));
       return;
     }
+    // `help <verb>` — surface the per-verb USAGE_HINTS so users don't have to
+    // scroll the full help page to find one example. Aliases are resolved
+    // through VERB_ALIASES so `help o` works the same as `help open`.
+    if (lower.startsWith('help ') || lower.startsWith('? ')) {
+      const arg = lower.split(/\s+/, 2)[1]?.trim();
+      if (arg) {
+        const alias = VERB_ALIASES[arg] ?? arg;
+        const hint = USAGE_HINTS[alias];
+        if (hint) {
+          process.stdout.write(`  ${c.muted('usage:')} ${c.teal.bold(hint)}\n`);
+        } else {
+          // Unknown — try did-you-mean over the alias map.
+          const suggestion = nearestVerb(arg);
+          process.stdout.write(
+            `  ${c.muted(`no help for '${arg}'`)}` +
+            (suggestion ? ` ${c.muted('— did you mean')} ${c.teal.bold(suggestion)}${c.muted('?')}` : '') +
+            '\n',
+          );
+        }
+      } else {
+        process.stdout.write(renderHelp(this.engine));
+      }
+      return;
+    }
     if (lower === 'exit' || lower === 'quit') {
       this.rl.close();
       return;
@@ -968,7 +1046,12 @@ export class MagicTerminal {
       return;
     }
     if (!parsed) {
-      process.stdout.write(`${chalk.red('unknown command: ')}${line}\n${c.muted("type 'help' to see commands")}\n`);
+      const firstTok = line.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
+      const suggestion = firstTok ? nearestVerb(firstTok) : null;
+      const hint = suggestion
+        ? ` ${c.muted('— did you mean')} ${c.teal.bold(suggestion)}${c.muted('?')}`
+        : ` ${c.muted("type 'help' to see commands")}`;
+      process.stdout.write(`${chalk.red('unknown command: ')}${line}${hint}\n`);
       return;
     }
 

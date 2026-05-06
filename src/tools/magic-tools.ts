@@ -1057,12 +1057,43 @@ export const magicOpen: ToolDefinition = {
     );
 
     const liqStr = result.liquidationPrice && result.liquidationPrice > 0 ? chalk.yellow(formatPrice(result.liquidationPrice)) : chalk.dim('N/A');
+    // Distance-to-liq as % of entry. Mirrors the official UI's risk pill.
+    let distancePct = 0;
+    if (
+      Number.isFinite(result.entryPrice) && result.entryPrice > 0 &&
+      Number.isFinite(result.liquidationPrice) && result.liquidationPrice > 0
+    ) {
+      const sideStr = String(params.side).toLowerCase();
+      const raw = sideStr === 'long'
+        ? (result.entryPrice - result.liquidationPrice) / result.entryPrice
+        : (result.liquidationPrice - result.entryPrice) / result.entryPrice;
+      distancePct = Math.max(0, raw) * 100;
+    }
+    const distanceColor = distancePct >= 30 ? c.long : distancePct >= 15 ? c.warn : c.short;
     const rows: Array<{ label: string; value: string }> = [
       { label: 'Entry', value: chalk.bold(formatPrice(result.entryPrice)) },
       { label: 'Liquidation', value: liqStr },
+    ];
+    if (distancePct > 0) {
+      rows.push({ label: 'Dist to Liq', value: distanceColor(`${distancePct.toFixed(2)}%`) });
+    }
+    rows.push(
       { label: 'Size', value: chalk.bold(formatUsd(result.sizeUsd)) },
       { label: 'Collateral', value: formatUsd(collateral) },
-    ];
+    );
+    // Open fee from the canonical SDK quote — now wired through OpenPositionResult.
+    if (typeof result.feeUsd === 'number' && result.feeUsd > 0) {
+      rows.push({ label: 'Open Fee', value: c.muted(formatUsd(result.feeUsd)) });
+    }
+    // Swap-required indicator — when the user paid in a token different from
+    // the lock token, the program does an internal swap with extra slippage.
+    if (result.swapRequired && result.lockSymbol) {
+      const payToken = String(params.collateralToken ?? 'USDC').toUpperCase();
+      rows.push({
+        label: 'Swap',
+        value: c.warn(`${payToken} → ${result.lockSymbol}`),
+      });
+    }
     if (params.tp) rows.push({ label: 'Take Profit', value: c.long(formatPrice(params.tp as number)) });
     if (params.sl) rows.push({ label: 'Stop Loss',   value: c.short(formatPrice(params.sl as number)) });
 

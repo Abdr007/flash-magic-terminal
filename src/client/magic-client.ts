@@ -786,11 +786,17 @@ export class MagicTradeClient {
 
       // Use the SDK's canonical sizeUsd (fees baked in) so card matches preview.
       const canonicalSizeUsd = Number((quote.sizeUsd as BN).toString()) / USD_POWER;
+      const feeUsdNum = quote.entryFeeUsd
+        ? Number((quote.entryFeeUsd as BN).toString()) / USD_POWER
+        : 0;
       return {
         txSignature: sig,
         entryPrice: entryPriceForReturn,
         liquidationPrice: liqPriceForReturn,
         sizeUsd: canonicalSizeUsd,
+        feeUsd: Number.isFinite(feeUsdNum) ? feeUsdNum : 0,
+        lockSymbol,
+        swapRequired: Boolean(quote.swapRequired),
       };
     } catch (err) {
       guard.logAudit({
