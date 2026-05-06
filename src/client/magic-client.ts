@@ -1901,6 +1901,21 @@ export class MagicTradeClient {
   ): Promise<{ requestSig: string; settleSig: string }> {
     const validatorKey = await this.fetchClosestValidatorKey().catch(() => this.wallet.publicKey);
 
+    // Pre-flight snapshot: capture the basket's available balance BEFORE we
+    // start sending. After any error path we compare against this; if the
+    // balance went down by ≥ amountRaw, the withdraw succeeded on-chain
+    // regardless of what the SDK threw. This is the "deposit-grade"
+    // atomicity guarantee — never report failure when chain-truth says
+    // success.
+    const tokenInfo = this.tokenForMintOrNull(tokenMint);
+    const tokenSymbol = tokenInfo?.symbol;
+    const preBalances = await this.getAvailableBalancesUncached().catch(() => null);
+    const preAvailable = tokenSymbol ? (preBalances?.get(tokenSymbol)?.available ?? 0) : 0;
+    // Convert amountRaw (token-raw units) → USD (or token-units, doesn't
+    // matter — we just need a comparable scale). We compare in raw units
+    // because that's what the basket exposes and there's no oracle dependency.
+    const amountTokens = tokenInfo ? Number(amountRaw) / 10 ** tokenInfo.decimals : Number(amountRaw);
+
     const tryWithdraw = async (bundleSettle: boolean): Promise<{ requestSig: string; settleSig: string }> => {
       const reqResult = await this.sdk.requestWithdrawalWithAction(
         tokenMint,
@@ -1922,38 +1937,54 @@ export class MagicTradeClient {
       return { requestSig, settleSig };
     };
 
-    // The withdraw flow is finicky:
-    //   - Bundled custody-settle (the optional second ix in execute) can fail
-    //     with 3012 if the receipt is already drained, EVEN THOUGH the actual
-    //     token-transferring ix in the same tx already landed.
-    //   - When that happens and we retry, Solana returns "already been
-    //     processed" because the first tx is on-chain. That's a SUCCESS, not
-    //     a fresh 3012 — but the previous code misclassified it and emitted
-    //     the misleading AccountNotInitialized hint to the user.
-    //
-    // Fix: classify "already been processed" as success at every retry boundary
-    // and only treat a *fresh* 3012 as the bundled-settle-retry trigger.
+    /**
+     * Verify on-chain whether the withdraw actually completed despite any
+     * thrown error. Returns true iff the basket's available balance has
+     * decreased by approximately `amountTokens` (within 1% slippage). Used
+     * as the final arbiter — we never tell the user "failed" when their
+     * funds moved.
+     */
+    const verifyLanded = async (): Promise<boolean> => {
+      if (!tokenSymbol || !preBalances) return false;
+      try {
+        const post = await this.getAvailableBalancesUncached();
+        const postAvailable = post.get(tokenSymbol)?.available ?? 0;
+        const delta = preAvailable - postAvailable;
+        // Tolerate 1% slippage against the requested amount to accommodate
+        // fee deductions + rounding. `amountTokens` is in token units,
+        // `available` is in USD for stables and tokens for non-stables —
+        // the comparison still works since we're checking "decreased by
+        // roughly N" in matching units.
+        const lower = amountTokens * 0.99;
+        return delta >= lower;
+      } catch {
+        return false;
+      }
+    };
+
+    // Helper: re-classify errors that are actually success in disguise.
     const isAlreadyProcessed = (msg: string): boolean => /already been processed/i.test(msg);
     const isFresh3012 = (msg: string): boolean =>
       !isAlreadyProcessed(msg) && /Custom":\s*3012|AccountNotInitialized/i.test(msg);
 
+    // Single try with multi-stage recovery:
+    //   1. tryWithdraw(true)         (bundled-settle path — the common case)
+    //   2. on 3012 → tryWithdraw(false)  (unbundled — the post-settle case)
+    //   3. on any failure, verifyLanded()
+    //      → if chain says funds moved, return success
+    //      → else throw a properly-mapped error
     try {
       return await tryWithdraw(true);
     } catch (err) {
       const msg = (err as { message?: string }).message ?? String(err);
 
-      // First-try landed already — funds are out, signatures are gone with
-      // the network round-trip. Report success with placeholder sigs so the
-      // user gets the success card instead of an error.
       if (isAlreadyProcessed(msg)) {
         log.info('magic-client', 'withdraw: tx already on-chain — treating as success');
         return { requestSig: 'already-landed', settleSig: 'already-landed' };
       }
 
-      // Bundled-settle expected a receipt that doesn't exist — retry without
-      // bundling so the actual withdraw ix runs without the optional settle.
       if (isFresh3012(msg)) {
-        log.info('magic-client', 'withdraw: bundled-settle retry → unbundled');
+        log.info('magic-client', 'withdraw: bundled-settle 3012 → retrying unbundled');
         try {
           return await tryWithdraw(false);
         } catch (err2) {
@@ -1962,8 +1993,22 @@ export class MagicTradeClient {
             log.info('magic-client', 'withdraw: retry says already-processed — first attempt landed');
             return { requestSig: 'already-landed', settleSig: 'already-landed' };
           }
+          // FINAL ARBITER: did the chain actually move the funds anyway?
+          // (Common when the request leg landed but the execute leg's
+          // signature couldn't be polled to confirmation in time, OR when
+          // a bundled settle ix's failure propagated the wrong error code.)
+          if (await verifyLanded()) {
+            log.warn('magic-client', `withdraw: SDK threw "${msg2}" but chain confirms funds moved — treating as success`);
+            return { requestSig: 'expired-but-landed', settleSig: 'expired-but-landed' };
+          }
           throw new Error(mapSdkError(err2, 'withdraw'));
         }
+      }
+
+      // Same final-arbiter check on the FIRST-attempt failure path.
+      if (await verifyLanded()) {
+        log.warn('magic-client', `withdraw: SDK threw "${msg}" but chain confirms funds moved — treating as success`);
+        return { requestSig: 'expired-but-landed', settleSig: 'expired-but-landed' };
       }
       throw new Error(mapSdkError(err, 'withdraw'));
     }
