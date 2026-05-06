@@ -543,6 +543,24 @@ export class MagicTradeClient {
     try {
       result = await this.sdk.getEntryPriceAndFee(targetSymbol, lock, sdkSide, this.poolConfig, new BN(1));
     } catch (err) {
+      // SDK simulation needs the user's basket/UDL accounts. Fresh
+      // wallets (pre-`magic setup`) hit ProgramAccountNotFound /
+      // AccountNotInitialized here — but a price read shouldn't require
+      // any user-side setup. Fall back to a direct Pyth Hermes read
+      // using the custody's published `pythTicker`. This is what the
+      // monitor TUI already uses for its 24/7 mainnet feed; here we
+      // wire it as the price-tool fallback so `magic price SOL` works
+      // the moment a user runs it on a brand-new install.
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/ProgramAccountNotFound|AccountNotInitialized|Account.*does not exist/i.test(msg)) {
+        const fallback = await this.fetchOraclePriceFromPyth(targetSymbol).catch(() => null);
+        if (fallback !== null && fallback > 0) {
+          if (Number.isFinite(fallback)) {
+            this.oracleCache.set(targetSymbol, { price: fallback, fetchedAt: Date.now() });
+          }
+          return fallback;
+        }
+      }
       throw toTradingError(err, 'price');
     }
     const entry = result.entryPrice as { price: BN; exponent: number };
@@ -557,6 +575,24 @@ export class MagicTradeClient {
       this.oracleCache.set(targetSymbol, { price, fetchedAt: Date.now() });
     }
     return price;
+  }
+
+  /**
+   * Direct Pyth Hermes price read — used as a fallback when the SDK's
+   * program-simulation path can't run (fresh wallets without basket /
+   * UDL accounts). The custody's `pythTicker` (e.g. `Crypto.SOL/USD`)
+   * maps 1:1 to a Pyth Hermes feed id; the result is comparable to the
+   * SDK's `entryPrice` for read-only purposes (no fee component).
+   */
+  private async fetchOraclePriceFromPyth(targetSymbol: string): Promise<number | null> {
+    const cust = this.poolConfig.custodies.find((c) => c.symbol === targetSymbol.toUpperCase());
+    if (!cust || !cust.pythTicker) return null;
+    const { getPythService } = await import('../data/pyth-prices.js');
+    const svc = getPythService();
+    const map = await svc.getCurrentPrices([cust.pythTicker]).catch(() => null);
+    if (!map) return null;
+    const entry = map.get(cust.pythTicker);
+    return entry && Number.isFinite(entry.price) && entry.price > 0 ? entry.price : null;
   }
 
   /**

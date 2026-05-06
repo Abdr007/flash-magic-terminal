@@ -277,7 +277,7 @@ function nearestVerb(input: string): string | null {
   const candidates = new Set<string>([
     ...Object.keys(VERB_ALIASES),
     'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
-    'kill', 'resume', 'init', 'env',
+    'kill', 'resume', 'init', 'env', 'feedback',
   ]);
   let best: { verb: string; d: number } | null = null;
   for (const v of candidates) {
@@ -653,6 +653,7 @@ const HELP_GROUPS: HelpGroup[] = [
       { cmd: 'doctor',                         hint: 'Full health probe — RPC, ER, oracle, wallet, SDK, disk' },
       { cmd: 'perf',                           hint: 'Read-cache hit rate + RPC latency telemetry' },
       { cmd: 'kill / resume',                  hint: 'Persistent kill switch — refuse / re-allow signing' },
+      { cmd: 'feedback "msg"',                 hint: 'Save a local note + env fingerprint to ~/.magic/feedback.jsonl' },
     ],
   },
   {
@@ -827,7 +828,7 @@ export class MagicTerminal {
         const verbs = new Set<string>([
           ...Object.keys(VERB_ALIASES),
           'help', 'exit', 'quit', 'clear', 'wallet', 'rpc', 'monitor', 'watch',
-          'kill', 'resume', 'init', 'env',
+          'kill', 'resume', 'init', 'env', 'feedback',
         ]);
         const matches = Array.from(verbs)
           .filter((v) => v.startsWith(trimmed.toLowerCase()))
@@ -1181,6 +1182,14 @@ export class MagicTerminal {
     // and where the config.json lives.
     if (lower === 'env' || lower === 'env show') {
       await this.handleEnvShow();
+      return;
+    }
+
+    // `feedback` — capture a free-form note in `~/.magic/feedback.jsonl`
+    // with a sanitised env fingerprint so the user has structured forensic
+    // context to attach when they file a bug. `feedback list` shows recent.
+    if (lower === 'feedback' || lower === 'feedback list' || lower.startsWith('feedback ')) {
+      await this.handleFeedback(line);
       return;
     }
 
@@ -1841,6 +1850,104 @@ export class MagicTerminal {
       process.stdout.write(c.muted('  init cancelled — no changes written\n'));
     }
     void cfgPath; // referenced only by NO_DNA branch; kept for future re-use.
+  }
+
+  /**
+   * `feedback "msg"` / `feedback list` — local journal of user notes,
+   * captured with a sanitised env fingerprint. Lives at
+   * `~/.magic/feedback.jsonl` (mode 0600, no key material). The user
+   * attaches it when filing a bug; we never auto-upload.
+   */
+  private async handleFeedback(line: string): Promise<void> {
+    const { recordFeedback, readFeedback, buildEnvFingerprint } =
+      await import('../security/feedback-journal.js');
+    const rest = line.replace(/^feedback\s*/i, '').trim();
+
+    if (rest === 'list' || rest === '') {
+      // Default no-arg behaviour shows recent entries — short rather than
+      // making the user remember a separate `list` subcommand. They get
+      // the typical "where's my feedback go" answer in one shot.
+      if (rest === '') {
+        process.stdout.write([
+          '',
+          `  ${c.cyan.bold('Feedback')}`,
+          c.faint('  ' + '─'.repeat(60)),
+          `  ${c.muted('Capture a quick note (saved to ~/.magic/feedback.jsonl):')}`,
+          `    ${c.teal.bold('feedback "the close button shows wrong PnL"')}`,
+          `    ${c.teal.bold('feedback list')}                      ${c.muted('show recent entries')}`,
+          '',
+          `  ${c.muted('Categorise:')}  ${c.teal('feedback bug "..."')} ${c.muted('|')} ${c.teal('feature')} ${c.muted('|')} ${c.teal('praise')} ${c.muted('|')} ${c.teal('confusion')}`,
+          '',
+        ].join('\n'));
+      }
+      const entries = readFeedback(10);
+      if (entries.length === 0) {
+        process.stdout.write(`  ${c.muted('no feedback recorded yet')}\n\n`);
+        return;
+      }
+      process.stdout.write(`  ${c.cyan.bold('Recent feedback')}\n`);
+      process.stdout.write(c.faint('  ' + '─'.repeat(60)) + '\n');
+      for (const e of entries) {
+        const t = new Date(e.ts).toLocaleString();
+        const kindLabel = e.kind ? c.teal(e.kind.padEnd(9)) : c.muted('(other)  ');
+        process.stdout.write(`  ${c.muted(t.padEnd(22))}${kindLabel} ${e.message}\n`);
+      }
+      process.stdout.write('\n');
+      return;
+    }
+
+    // Parse optional kind prefix: `feedback bug "msg"` etc.
+    const kinds = ['bug', 'feature', 'praise', 'confusion', 'other'] as const;
+    let kind: typeof kinds[number] | undefined;
+    let message = rest;
+    const firstWord = rest.split(/\s+/, 1)[0]?.toLowerCase();
+    if (firstWord && (kinds as readonly string[]).includes(firstWord)) {
+      kind = firstWord as typeof kinds[number];
+      message = rest.slice(firstWord.length).trim();
+    }
+    // Strip surrounding quotes if the user wrapped the message.
+    message = message.replace(/^["']|["']$/g, '');
+
+    if (!message) {
+      process.stdout.write(c.short('  feedback message is empty\n'));
+      this.lastFailed = true;
+      return;
+    }
+
+    const env = buildEnvFingerprint({
+      version: '0.3.0',
+      network: this.config.network,
+      pool: this.config.poolName,
+      l1RpcUrl: this.config.l1RpcUrl,
+      walletConnected: this.walletManager.isConnected,
+    });
+
+    const path = recordFeedback({
+      ts: new Date().toISOString(),
+      message,
+      kind,
+      env,
+    });
+
+    if (process.env.NO_DNA) {
+      process.stdout.write(JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: 'result',
+        alias: 'feedback',
+        success: !!path,
+        recorded: !!path,
+        path,
+      }) + '\n');
+      return;
+    }
+
+    if (!path) {
+      process.stdout.write(c.short('  could not write to ~/.magic/feedback.jsonl\n'));
+      this.lastFailed = true;
+      return;
+    }
+    process.stdout.write(`  ${c.long('✔')}  ${c.muted('Recorded.')} ${c.faint(path)}\n`);
+    process.stdout.write(`  ${c.muted('Attach this file when reporting bugs at:')} ${c.cyan('https://github.com/Abdr007/flash-magic-terminal/issues')}\n\n`);
   }
 
   /**
