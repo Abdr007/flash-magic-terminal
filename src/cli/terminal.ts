@@ -312,6 +312,11 @@ const SIGNING_VERBS = new Set<string>([
   'deposit',
   'withdraw',
   'settle',
+  // `setup` triggers L1 signing of UDL + basket + delegation ixs. Without
+  // listing it here, MAGIC_AUTO_CONFIRM=false would silently auto-sign.
+  'setup',
+  // Trigger orders without `place-limit` already listed via 'trigger-order'.
+  'trigger',
 ]);
 
 const N = (s: string | undefined): number | undefined => {
@@ -976,7 +981,11 @@ export class MagicTerminal {
       }
       cleanShutdown('SIGINT');
     });
-    process.once('SIGTERM', () => cleanShutdown('SIGTERM'));
+    // SIGTERM is owned by `src/index.ts` — it registers a single handler
+    // that calls `terminal.shutdown()`. Registering one HERE too caused
+    // `shutdown()` to run twice on a kill signal (rl.close() throws on
+    // the second call, alerts/reconciler/timers are stopped twice). Idempotency
+    // in shutdown() guards against the double-fire if anything still races.
   }
 
   private installLineHandler(): void {
@@ -1800,13 +1809,18 @@ export class MagicTerminal {
     const cfgPath = userConfigPath();
     const { existsSync } = await import('fs');
 
-    // Mask any URL credentials and any 64+ char base58 strings (likely keys).
+    // Reuse the rpc-manager's URL masker (it's the project's authoritative
+    // path-token scrubber — handles QuickNode `/<token>/` paths, Triton
+    // `<token>.solana-mainnet.rpcpool.com` subdomains, and `?api-key=`
+    // query params). Without this, the env view leaks api keys to stdout
+    // / NO_DNA agent transcripts.
+    const { maskRpcUrl } = await import('../network/rpc-manager.js');
     const mask = (v: string | undefined): string => {
       if (!v) return c.faint('— unset —');
-      if (/^https?:\/\//i.test(v)) {
-        try { return new URL(v).host + new URL(v).pathname; } catch { /* fall through */ }
-      }
-      if (v.length > 64) return v.slice(0, 8) + '…' + v.slice(-4);
+      // URL-shaped values get path+query-aware masking.
+      if (/^https?:\/\//i.test(v)) return maskRpcUrl(v);
+      // Long opaque strings — likely keys / tokens / sigs. Truncate aggressively.
+      if (v.length > 32) return v.slice(0, 4) + '…' + v.slice(-4);
       return v;
     };
     const tracked = [
@@ -1821,6 +1835,17 @@ export class MagicTerminal {
     const backups = loadBackupL1Rpcs();
 
     if (process.env.NO_DNA) {
+      // CRITICAL: agents may pipe this to LLM transcripts / CI logs / shell
+      // scrollback. Mask EVERY value — never emit raw URLs/tokens.
+      const maskedEnv: Record<string, string> = {};
+      for (const k of tracked) {
+        const v = values[k];
+        maskedEnv[k] = v == null ? '' : (
+          /^https?:\/\//i.test(v) ? maskRpcUrl(v) :
+          (v.length > 32 ? v.slice(0, 4) + '…' + v.slice(-4) : v)
+        );
+      }
+      const maskedBackups = backups.map((b) => maskRpcUrl(b));
       process.stdout.write(JSON.stringify({
         ts: new Date().toISOString(),
         kind: 'result',
@@ -1830,8 +1855,8 @@ export class MagicTerminal {
         envExists: existsSync(envPath),
         configPath: cfgPath,
         configExists: existsSync(cfgPath),
-        env: values,
-        backupRpcs: backups,
+        env: maskedEnv,
+        backupRpcs: maskedBackups,
       }) + '\n');
       return;
     }
@@ -1858,8 +1883,19 @@ export class MagicTerminal {
     process.stdout.write(lines.join('\n'));
   }
 
-  /** Tear down all background timers + cached clients. */
+  /**
+   * Idempotency flag — `shutdown()` is called from BOTH the graceful exit
+   * path in `index.ts` (after `terminal.start()` returns) AND from any
+   * signal handlers. Without this, double-fires double-close readline,
+   * double-stop alerts/reconciler/timers, double-zero the keypair (the
+   * try/catch ladder absorbs the errors but it's wasteful and racy).
+   */
+  private _shuttingDown = false;
+
+  /** Tear down all background timers + cached clients. Idempotent. */
   async shutdown(): Promise<void> {
+    if (this._shuttingDown) return;
+    this._shuttingDown = true;
     try { unbindReadline(); } catch { /* ignore */ }
     try { this.rl.close(); } catch { /* ignore */ }
     try { stopMagicAlerts(); } catch { /* ignore */ }

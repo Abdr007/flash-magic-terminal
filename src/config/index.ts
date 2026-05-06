@@ -8,7 +8,7 @@
 import { config as loadDotenv } from 'dotenv';
 import { homedir } from 'os';
 import { resolve, isAbsolute } from 'path';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 import type { MagicConfig } from '../types/index.js';
 import { safeEnvBool, safeEnvNumber, safeEnvString } from '../utils/safe-env.js';
 
@@ -60,8 +60,15 @@ export function saveConfigField(key: keyof ConfigFileData | string, value: unkno
   }
   if (value === undefined) delete data[key];
   else data[key] = value;
-  mkdirSync(resolve(homedir(), '.magic'), { recursive: true });
-  writeFileSync(CONFIG_PATH, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  // mode 0700 on the dir + 0600 on the file — config.json routinely stores
+  // RPC URLs that contain api keys (Helius / Triton / QuickNode). Default
+  // umask 022 would write 0644 (world-readable). Explicit modes prevent
+  // a credential leak on shared hosts.
+  mkdirSync(resolve(homedir(), '.magic'), { recursive: true, mode: 0o700 });
+  writeFileSync(CONFIG_PATH, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  // Retroactively chmod in case the file was created by a prior version
+  // without an explicit mode. Best-effort; never blocks the write.
+  try { chmodSync(CONFIG_PATH, 0o600); } catch { /* best-effort */ }
 }
 
 /**

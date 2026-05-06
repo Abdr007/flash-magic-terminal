@@ -371,6 +371,14 @@ async function runOneShot(args: string[]): Promise<void> {
     try { walletManager.disconnect(); } catch { /* ignore */ }
     process.exit(0);
   });
+  // SIGTERM (k8s pod terminating, CI runner timing out) — zero the keypair
+  // before the process dies so a core dump or heap snapshot doesn't capture
+  // live key material. The interactive path has its own SIGTERM handler;
+  // the one-shot path was previously missing one (security audit finding).
+  process.on('SIGTERM', () => {
+    try { walletManager.disconnect(); } catch { /* ignore */ }
+    process.exit(0);
+  });
 
   // Build the terminal but DON'T enter the REPL — call handle() once.
   const terminal = new MagicTerminal(config!, walletManager);

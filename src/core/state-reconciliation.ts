@@ -106,8 +106,13 @@ class StateReconciler {
   async reconcile(): Promise<ReconcileSnapshot | null> {
     if (!this.client) return null;
     if (this.inflight) return this.inflight;
-    this.inflight = this.doReconcile().finally(() => { this.inflight = null; });
-    return this.inflight;
+    // Capture-and-compare in finally so a setClient() that nulled
+    // `this.inflight` mid-flight, followed by a fresh reconcile() call,
+    // doesn't get its inflight clobbered by THIS promise's stale finally.
+    const me = this.doReconcile();
+    this.inflight = me;
+    me.finally(() => { if (this.inflight === me) this.inflight = null; });
+    return me;
   }
 
   /**
@@ -180,6 +185,12 @@ class StateReconciler {
         triggerCount,
         availableByToken,
       };
+      // Re-check generation immediately before the assignment. The check at
+      // line 148 happened before all the synchronous post-processing above
+      // — a setClient() that fired between Promise.all resolving and now
+      // would otherwise leak a snapshot from the previous wallet into the
+      // new session. Synchronous re-check costs nothing.
+      if (startGen !== this.generation) return null;
       this.lastSnapshot = snap;
 
       if (!this.firstReconcileDone) {

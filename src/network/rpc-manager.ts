@@ -279,8 +279,42 @@ let _instance: RpcManager | null = null;
 export function setRpcManager(m: RpcManager | null): void { _instance = m; }
 export function getRpcManager(): RpcManager | null { return _instance; }
 
-/** Mask api-key style query params in URLs for display. */
+/**
+ * Mask credentials in RPC URLs for display. Covers the three common
+ * provider patterns:
+ *   - Helius / Alchemy:   `?api-key=<token>`           → query param masked
+ *   - QuickNode:          `host.quiknode.pro/<token>/`  → path token masked
+ *   - Triton:             `<token>.solana-mainnet.rpcpool.com/<token>`
+ *                         → both subdomain and path-token masked
+ *   - Embedded creds:     `https://user:pass@host`     → userinfo masked
+ *
+ * Conservative: any opaque path segment 16+ chars long that's all
+ * `[A-Za-z0-9_-]` gets collapsed. False positives (e.g. a v1 path
+ * literally named "abcdefghijklmno0") are rare; false negatives (token
+ * leaking) are catastrophic.
+ */
 export function maskRpcUrl(url: string): string {
-  return url.replace(/([?&])(api[-_]?key|key|token|secret)=([^&]+)/gi,
+  let out = url;
+  // 1. Embedded userinfo (username:password@).
+  out = out.replace(/(https?:\/\/)([^/@\s]+)@/i, (_m, scheme: string) => `${scheme}***@`);
+  // 2. Query-param secrets.
+  out = out.replace(/([?&])(api[-_]?key|key|token|secret|auth)=([^&]+)/gi,
     (_m, p: string, q: string) => `${p}${q}=${'*'.repeat(8)}`);
+  // 3. Path-embedded tokens — any segment of 16+ urlsafe chars that doesn't
+  //    look like a normal path part (no dots, no equals).
+  try {
+    const u = new URL(out);
+    if (u.pathname && u.pathname !== '/') {
+      const segments = u.pathname.split('/');
+      const masked = segments.map((seg) => {
+        if (seg.length >= 16 && /^[A-Za-z0-9_-]+$/.test(seg)) {
+          return '***';
+        }
+        return seg;
+      });
+      u.pathname = masked.join('/');
+      out = u.toString();
+    }
+  } catch { /* not a parseable URL — leave string-mode result */ }
+  return out;
 }

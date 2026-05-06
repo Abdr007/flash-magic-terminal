@@ -43,9 +43,14 @@ export function killSwitchState(): KillSwitchState {
   let reason: string | undefined;
   let setAt: number | undefined;
   try {
-    const raw = readFileSync(FLAG_PATH, 'utf-8').trim();
-    if (raw) reason = raw;
-    setAt = statSync(FLAG_PATH).mtimeMs;
+    // Stat-first: refuse to read pathological-size flag files (would only
+    // happen if someone bypassed killSwitchOn and wrote raw to the path).
+    const stat = statSync(FLAG_PATH);
+    setAt = stat.mtimeMs;
+    if (stat.size <= MAX_REASON_BYTES + 64) {
+      const raw = readFileSync(FLAG_PATH, 'utf-8').trim();
+      if (raw) reason = raw;
+    }
   } catch {
     /* best-effort */
   }
@@ -55,11 +60,17 @@ export function killSwitchState(): KillSwitchState {
 /**
  * Activate the kill-switch. Idempotent — re-arming overwrites the reason
  * and bumps mtime so `setAt` reflects the most recent kill.
+ *
+ * Reason text is capped at 1 KiB to defuse a trivial DoS where a user (or
+ * compromised script) writes an unbounded reason and the prompt-render
+ * path tries to read it on every keystroke.
  */
+const MAX_REASON_BYTES = 1024;
 export function killSwitchOn(reason = ''): void {
   const dir = dirname(FLAG_PATH);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(FLAG_PATH, reason, { mode: 0o600 });
+  const safe = reason.length > MAX_REASON_BYTES ? reason.slice(0, MAX_REASON_BYTES) + '…' : reason;
+  writeFileSync(FLAG_PATH, safe, { mode: 0o600 });
 }
 
 /** Clear the kill-switch. No-op if it isn't currently set. */

@@ -39,6 +39,8 @@ interface Entry<V> {
 interface Pending<V> {
   promise: Promise<V>;
   startedAt: number;
+  /** Identity sentinel — finally block uses this to check if the slot is still ours. */
+  id: symbol;
 }
 
 export interface ReadCacheOptions {
@@ -73,6 +75,16 @@ export class ReadCache<V> {
    * Errors from `loader()` are NOT cached — failed reads are retried on
    * the next call so transient RPC blips don't lock in a bad result.
    */
+  /**
+   * Per-key epoch counter — incremented every time a key is busted (or
+   * `clear()` runs). The cold-path captures the epoch at fetch start; if
+   * the epoch advances during the await (a write path called `bust()`
+   * mid-fetch), the loader's stale result is discarded instead of being
+   * committed. Without this, a write that lands during an in-flight read
+   * silently leaks pre-write state into the cache for the next TTL window.
+   */
+  private epoch = new Map<string, number>();
+
   async get(key: string, loader: () => Promise<V>): Promise<V> {
     if (this.disabled) return loader();
 
@@ -96,9 +108,19 @@ export class ReadCache<V> {
     // Cold path — fire the loader, expose the promise to subsequent
     // concurrent callers via `inflight`, then commit on success.
     this.misses++;
+    const startEpoch = this.epoch.get(key) ?? 0;
+    // We use a sentinel object on the inflight Pending — the finally block
+    // checks `current.id === id` rather than reaching for a forward-declared
+    // promise variable, which TS rejects under strict use-before-assign.
+    const id = Symbol(key);
     const promise = (async (): Promise<V> => {
       try {
         const value = await loader();
+        // Stale-write guard: if the key was busted while the loader was in
+        // flight, the result reflects pre-write chain state. Drop it.
+        if ((this.epoch.get(key) ?? 0) !== startEpoch) {
+          return value;
+        }
         // Commit to cache.
         if (this.store.size >= this.maxEntries) {
           // Evict the oldest entry (Map iteration order = insertion order).
@@ -108,10 +130,15 @@ export class ReadCache<V> {
         this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
         return value;
       } finally {
-        this.inflight.delete(key);
+        // Only clear the in-flight slot if it's still ours — a bust() that
+        // ran during the await may have already replaced it. Without this
+        // check, a chained `.finally` from a stale promise can null out
+        // the in-flight entry of a freshly-issued one.
+        const current = this.inflight.get(key);
+        if (current && current.id === id) this.inflight.delete(key);
       }
     })();
-    this.inflight.set(key, { promise, startedAt: Date.now() });
+    this.inflight.set(key, { promise, startedAt: Date.now(), id });
     return promise;
   }
 
@@ -121,15 +148,28 @@ export class ReadCache<V> {
    *   bust('portfolio:')        // after open/close/increase/decrease
    *   bust('vault:')            // after deposit/withdraw/settle
    *   bust('markets:')          // after rpc-set (rare)
+   *
+   * In-flight loaders for matching keys also get their epoch bumped — when
+   * they resolve, their results are discarded instead of being written to
+   * the cache. This closes the "write lands during read" stale-leak window.
    */
   bust(prefix: string): void {
     for (const k of Array.from(this.store.keys())) {
       if (k.startsWith(prefix)) this.store.delete(k);
     }
+    // Bump epoch for matching keys (covers in-flight loaders too).
+    for (const k of Array.from(this.inflight.keys())) {
+      if (k.startsWith(prefix)) this.epoch.set(k, (this.epoch.get(k) ?? 0) + 1);
+    }
   }
 
   /** Wipe the entire cache. Used on wallet switch and explicit `magic refresh`. */
   clear(): void {
+    // Bump every in-flight key's epoch so any pending loader's commit is
+    // discarded — same staleness window as `bust()` but for a full clear.
+    for (const k of this.inflight.keys()) {
+      this.epoch.set(k, (this.epoch.get(k) ?? 0) + 1);
+    }
     this.store.clear();
     this.inflight.clear();
   }
