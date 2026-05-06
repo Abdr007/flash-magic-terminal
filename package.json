@@ -6,7 +6,8 @@
   "main": "dist/index.js",
   "types": "dist/sdk.d.ts",
   "bin": {
-    "magic": "dist/index.js"
+    "magic": "dist/index.js",
+    "flash-magic": "dist/index.js"
   },
   "exports": {
     ".": {

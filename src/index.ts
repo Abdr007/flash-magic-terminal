@@ -34,6 +34,7 @@ ${c.cyan('USAGE')}
   ${c.teal.bold('magic <verb> [args]')}            run one command and exit (one-shot)
   ${c.teal.bold('magic --help')}                   show this help
   ${c.teal.bold('magic --version')}                print version
+  ${c.muted('(`flash-magic` is also installed as an alias for systems where `magic` collides — ImageMagick, etc.)')}
 
 ${c.cyan('FIRST RUN')}
   ${c.teal('magic init')}                     bootstrap ~/.magic/.env (no wallet needed)

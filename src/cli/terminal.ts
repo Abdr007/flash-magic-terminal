@@ -1050,9 +1050,28 @@ export class MagicTerminal {
 
   private async handle(line: string): Promise<void> {
     this.lastFailed = false;
+    // Pasted-in / shell-history input often arrives with stray junk: a
+    // trailing line-continuation backslash (`help\`), a stray semicolon, a
+    // markdown bullet, etc. Strip the obvious cases so the user gets the
+    // command they typed instead of a "did you mean: help?" miss.
+    line = line
+      .replace(/^[\s>•·*]+/, '')      // leading whitespace / quoting glyphs
+      .replace(/[\s\\;,]+$/, '')      // trailing whitespace / `\` / `;` / `,`
+      .trim();
+    if (!line) return;
     const lower = line.toLowerCase();
     if (lower === 'help' || lower === '?') {
       process.stdout.write(renderHelp(this.engine));
+      return;
+    }
+    // Common confusion: a user types `magic` (the binary name) inside the
+    // REPL because they're following a doc that said "run `magic`". They're
+    // already in it — show a friendly note + redirect to help instead of
+    // the cryptic "unknown command".
+    if (lower === 'magic' || lower === 'flash-magic') {
+      process.stdout.write(
+        `  ${c.muted('You are already inside')} ${c.teal.bold('magic')}${c.muted('. Type')} ${c.teal.bold('help')} ${c.muted('for the command list, or')} ${c.teal.bold('exit')} ${c.muted('to leave.')}\n`,
+      );
       return;
     }
     // `help <verb>` — surface the per-verb USAGE_HINTS so users don't have to
@@ -1712,6 +1731,12 @@ export class MagicTerminal {
       return;
     }
 
+    // We're inside the REPL when this method runs (we're a member of
+    // MagicTerminal), so the `Next steps` should describe REPL verbs the
+    // user can type RIGHT NOW — not "run magic" which they're already in.
+    // The one-shot path never reaches here (runOnce → handle → init prints
+    // its own block); but to be safe we still distinguish via this.processing
+    // / readline activity, falling back to the in-REPL form.
     const lines: string[] = [];
     lines.push('');
     lines.push(`  ${c.teal.bold('Flash Magic Terminal')}  ${c.muted('— first-run setup')}`);
@@ -1720,14 +1745,17 @@ export class MagicTerminal {
     lines.push(`  ${c.muted('Config     ')} ${cfgPath}  ${c.muted('(written by `rpc set/add/remove`)')}`);
     lines.push(`  ${c.muted('Wallets    ')} ${join(homedir(), '.flash', 'wallets')}/  ${c.muted('(imported by interactive flow)')}`);
     lines.push('');
-    lines.push(`  ${c.cyan.bold('Next steps')}`);
-    lines.push(`    1. ${c.muted('Edit')} ${c.cyan(envPath)}`);
-    lines.push(`       ${c.muted('— set')} ${c.teal('MAGIC_L1_RPC_URL')} ${c.muted('to a premium RPC (Helius/QuickNode/Triton)')}`);
-    lines.push(`       ${c.muted('— set')} ${c.teal('MAX_COLLATERAL_PER_TRADE')} ${c.muted('and friends if running an agent')}`);
-    lines.push(`    2. ${c.muted('Run')} ${c.teal.bold('magic')} ${c.muted('to import a wallet (interactive)')}`);
-    lines.push(`    3. ${c.muted('Or use one-shot:')} ${c.teal('magic markets')} ${c.muted('· no wallet needed for reads after')} ${c.teal('magic init')}`);
+    lines.push(`  ${c.cyan.bold('Next steps  ')}${c.muted('— type these right here in the REPL')}`);
+    lines.push(`    1. ${c.muted('Edit your env file:')}  ${c.cyan(envPath)}`);
+    lines.push(`       ${c.muted('— set')} ${c.teal('MAGIC_L1_RPC_URL')} ${c.muted('to a premium RPC (Helius / QuickNode / Triton)')}`);
+    lines.push(`       ${c.muted('— set')} ${c.teal('MAX_COLLATERAL_PER_TRADE')}${c.muted(', ')}${c.teal('MAX_LEVERAGE')}${c.muted(' if running an agent')}`);
+    lines.push(`    2. ${c.muted('Or update RPC inline:')}  ${c.teal.bold('rpc set <https://...>')}  ${c.muted('(persists to config.json)')}`);
+    lines.push(`    3. ${c.muted('Initialise on-chain accounts:')}  ${c.teal.bold('setup')}  ${c.muted('(idempotent)')}`);
+    lines.push(`    4. ${c.muted('Fund the basket:')}  ${c.teal.bold('deposit USDC 50')}`);
+    lines.push(`    5. ${c.muted('Sanity-check:')}  ${c.teal.bold('doctor')}  ${c.muted('— full health probe')}`);
     lines.push('');
-    lines.push(`  ${c.muted('Tip:')} ${c.cyan('NO_DNA=1 magic markets')} ${c.muted('outputs JSON for agents (https://no-dna.org)')}`);
+    lines.push(`  ${c.muted('Agent / scripted use (outside this REPL):')}`);
+    lines.push(`    ${c.cyan('NO_DNA=1 magic markets')}  ${c.muted('— JSON output, no prompts')}  ${c.faint('https://no-dna.org')}`);
     lines.push('');
     process.stdout.write(lines.join('\n'));
   }
