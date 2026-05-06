@@ -19,6 +19,7 @@ import { BN } from '@coral-xyz/anchor';
 import { ToolDefinition, ToolContext, ToolResult, TradeSide } from '../types/index.js';
 import { MagicTradeClient } from '../client/magic-client.js';
 import { formatPrice, formatUsd } from '../utils/format.js';
+import { getErrorMessage } from '../utils/retry.js';
 import { readMagicHistory, recordMagicTrade } from '../security/magic-history.js';
 import { startErHealthMonitor, getErHealthMonitor } from '../monitor/magic-er-health.js';
 import { startMagicAlerts, stopMagicAlerts, getMagicAlerts } from '../monitor/magic-alerts.js';
@@ -1012,11 +1013,11 @@ export const magicOpen: ToolDefinition = {
       if (params.tp || params.sl) {
         if (params.tp) {
           try { await client.placeTrigger(targetMarket, targetSide, params.tp as number, false); }
-          catch (err) { triggerNotes.push(`TP attach failed: ${(err as Error).message}`); }
+          catch (err) { triggerNotes.push(`TP attach failed: ${getErrorMessage(err)}`); }
         }
         if (params.sl) {
           try { await client.placeTrigger(targetMarket, targetSide, params.sl as number, true); }
-          catch (err) { triggerNotes.push(`SL attach failed: ${(err as Error).message}`); }
+          catch (err) { triggerNotes.push(`SL attach failed: ${getErrorMessage(err)}`); }
         }
       }
 
@@ -1222,7 +1223,7 @@ export const magicPrice: ToolDefinition = {
       return { success: false, message: `Unknown market '${sym}'. Run \`markets\` to see available symbols.` };
     }
     const price = await client.fetchOraclePrice(sym).catch((err) => {
-      throw new Error(`oracle read failed: ${(err as Error).message}`);
+      throw new Error(`oracle read failed: ${getErrorMessage(err)}`);
     });
     const lines = [
       '',
@@ -1607,7 +1608,7 @@ export const magicCloseAll: ToolDefinition = {
         const r = await client.closePosition(p.market, p.side as TradeSide);
         results.push({ market: p.market, side: p.side, ok: true, sig: r.txSignature });
       } catch (err) {
-        results.push({ market: p.market, side: p.side, ok: false, reason: (err as Error).message });
+        results.push({ market: p.market, side: p.side, ok: false, reason: getErrorMessage(err) });
       }
     }
     const ok = results.filter((r) => r.ok).length;
@@ -1925,7 +1926,7 @@ export const magicCancel: ToolDefinition = {
           results.push({ idx: i, ok: true, sig: r.txSignature });
         }
       } catch (err) {
-        results.push({ idx: i, ok: false, reason: (err as Error).message });
+        results.push({ idx: i, ok: false, reason: getErrorMessage(err) });
       }
     }
 
@@ -2157,7 +2158,7 @@ export const magicSetTriggers: ToolDefinition = {
         const r = await client.placeTrigger(market, side, params.tp as number, false);
         sigs.push({ kind: 'TP', price: params.tp as number, sig: r.txSignature });
       } catch (err) {
-        errs.push({ kind: 'TP', price: params.tp as number, reason: (err as Error).message });
+        errs.push({ kind: 'TP', price: params.tp as number, reason: getErrorMessage(err) });
       }
     }
     if (params.sl !== undefined) {
@@ -2165,7 +2166,7 @@ export const magicSetTriggers: ToolDefinition = {
         const r = await client.placeTrigger(market, side, params.sl as number, true);
         sigs.push({ kind: 'SL', price: params.sl as number, sig: r.txSignature });
       } catch (err) {
-        errs.push({ kind: 'SL', price: params.sl as number, reason: (err as Error).message });
+        errs.push({ kind: 'SL', price: params.sl as number, reason: getErrorMessage(err) });
       }
     }
 

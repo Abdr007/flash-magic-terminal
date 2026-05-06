@@ -54,6 +54,7 @@ import { validateInstructionPrograms } from '../security/validate-programs.js';
 import { getSigningGuard, type SigningAuditEntry } from '../security/signing-guard.js';
 import { assertNotKilled } from '../security/kill-switch.js';
 import { getLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/retry.js';
 import { mapSdkError } from './sdk-errors.js';
 
 const log = getLogger();
@@ -808,7 +809,7 @@ export class MagicTradeClient {
         leverage,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     } finally {
@@ -1024,7 +1025,7 @@ export class MagicTradeClient {
     try {
       balances = await this.getAvailableBalances();
     } catch (err) {
-      log.debug('magic-client', `reverse pre-check failed (${(err as Error).message}); attempting atomic`);
+      log.debug('magic-client', `reverse pre-check failed (${getErrorMessage(err)}); attempting atomic`);
       balances = null;
     }
     if (balances) {
@@ -1368,7 +1369,7 @@ export class MagicTradeClient {
           side,
           walletAddress: this.walletAddress,
           result: 'failed',
-          reason: (err as Error).message,
+          reason: getErrorMessage(err),
         });
         throw err;
       }
@@ -1451,7 +1452,7 @@ export class MagicTradeClient {
         side,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     }
@@ -1556,7 +1557,7 @@ export class MagicTradeClient {
         side,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     }
@@ -1611,7 +1612,7 @@ export class MagicTradeClient {
         side,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     }
@@ -1656,7 +1657,7 @@ export class MagicTradeClient {
         market: targetSymbol,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     }
@@ -1703,7 +1704,7 @@ export class MagicTradeClient {
         side,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: (err as Error).message,
+        reason: getErrorMessage(err),
       });
       throw err;
     }
@@ -1814,7 +1815,7 @@ export class MagicTradeClient {
         const sig = await this.settleCustody(sym);
         out.push({ symbol: sym, sig });
       } catch (err) {
-        out.push({ symbol: sym, sig: null, err: (err as Error).message });
+        out.push({ symbol: sym, sig: null, err: getErrorMessage(err) });
       }
     }
     return out;
@@ -2152,40 +2153,6 @@ export class MagicTradeClient {
    * return.
    */
   /**
-   * Fast foreground confirmation — polls getTransaction for up to ~2s. If
-   * the program rejected the tx (real on-chain AnchorError), throws with the
-   * mapped friendly message so the caller doesn't render a fake success card.
-   * Silent (returns) on timeout so we don't block the user if ER lag exceeds
-   * the budget — `pollErTxBackground` still picks it up later for forensics.
-   */
-  private async confirmErTxFast(sig: string, context: string): Promise<void> {
-    const erConn = (this.sdk as unknown as { erConnection: Connection | null }).erConnection;
-    if (!erConn) return;
-    const deadline = Date.now() + 2000;
-    const intervalMs = 120;
-    while (Date.now() < deadline) {
-      const tx = await erConn
-        .getTransaction(sig, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 })
-        .catch(() => null);
-      if (tx) {
-        if (tx.meta?.err) {
-          // Pull AnchorError from logs and map it to a friendly message.
-          const logs = tx.meta.logMessages ?? [];
-          const synthErr = new Error(`tx failed: ${JSON.stringify(tx.meta.err)}`);
-          (synthErr as unknown as { logs: string[] }).logs = logs;
-          const friendly = mapSdkError(synthErr, context);
-          throw new Error(friendly);
-        }
-        return; // confirmed clean
-      }
-      await new Promise((r) => setTimeout(r, intervalMs));
-    }
-    // Timed out — log forensically, don't block the user.
-    log.debug('magic-client', `[${context}] ${sig} not confirmed within 2s — falling back to background poll`);
-    this.pollErTxBackground(sig, context);
-  }
-
-  /**
    * Track every background-poll setTimeout so we can clear them in `shutdown()`.
    * Without this, dozens of pending timers fire after the REPL has closed and
    * write to a closed stdout. Bounded to ~256 in-flight to defend against a
@@ -2235,7 +2202,7 @@ export class MagicTradeClient {
           log.debug('magic-client', `[${context}] ${sig} confirmed at slot ${tx.slot ?? '?'}`);
         }
       } catch (err) {
-        log.debug('magic-client', `[${context}] background status poll failed for ${sig}: ${(err as Error).message}`);
+        log.debug('magic-client', `[${context}] background status poll failed for ${sig}: ${getErrorMessage(err)}`);
       }
     }, 2000);
     handle.unref?.();
@@ -2298,7 +2265,7 @@ export class MagicTradeClient {
         type: auditType,
         walletAddress: this.walletAddress,
         result: 'failed',
-        reason: `${context}: ${(err as Error).message}`,
+        reason: `${context}: ${getErrorMessage(err)}`,
       });
       throw err;
     }
