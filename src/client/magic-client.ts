@@ -1795,7 +1795,7 @@ export class MagicTradeClient {
    */
   async settleCustody(custodySymbol: string): Promise<string> {
     try {
-      // Step 1 — L1: create the settlementReceipt + commit ER state
+      // Step 1 — L1 request: create the settlementReceipt + commit ER state.
       const validatorKey = await this.fetchClosestValidatorKey().catch(() => this.wallet.publicKey);
       const requestResult = await this.sdk.requestCustodySettlementWithAction(custodySymbol, this.poolConfig, {
         commitFrequency: 300,
@@ -1803,15 +1803,46 @@ export class MagicTradeClient {
       });
       await this.sendL1Ixs(requestResult.instructions, requestResult.additionalSigners, `magic.settleRequest.${custodySymbol}`);
 
-      // Composite op: the user's `settle` triggers BOTH the L1 request and
-      // the ER process leg. Without this wait, the second leg hits the
-      // inter-trade rate-limit gate and the user sees "rate limited" even
-      // though their settlement request already landed.
+      // Composite op: rate-limit cooldown between legs so the second send
+      // doesn't get refused by the per-process rate-limit gate.
       await getSigningGuard().waitForRateLimit();
 
-      // Step 2 — ER: process the receipt, drain the basket
-      const processResult = await this.sdk.processCustodySettlementEr(custodySymbol, this.poolConfig);
-      return await this.sendErIxs(processResult.instructions, processResult.additionalSigners, `magic.settleProcess.${custodySymbol}`);
+      // Step 2 — L1 execute: drain the receipt back into the user's UDL.
+      // We use the SDK's low-level `executeCustodySettlementBaseChain` ix
+      // builder directly. The previous code routed the second leg via
+      // `processCustodySettlementEr` (ER side), which the on-chain program
+      // doesn't expose — it returned 3001 InstructionFallbackNotFound and
+      // left funds stuck in pendingCredits. The L1 path (executeCustody-
+      // SettlementBaseChain) is the same ix `executeWithdrawalBaseChain`
+      // bundles internally for the bundled-settle path, so it's
+      // battle-tested.
+      const custody = this.poolConfig.getCustodyFromSymbol(custodySymbol);
+      const tok = this.poolConfig.tokens.find((t) => t.symbol === custodySymbol);
+      const tokenProgramId = tok?.isToken2022
+        ? new PublicKey('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb')
+        : new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+      // Reach into the SDK's low-level instruction builder. Lazy-imported so
+      // a future SDK that renames / removes the export degrades gracefully
+      // (caller catches and surfaces a hint).
+      const ixModule = await import('@flash_trade/magic-trade-client/dist/instructions/executeCustodySettlementBaseChain.js')
+        .catch(() => null);
+      if (!ixModule || typeof ixModule.executeCustodySettlementBaseChain !== 'function') {
+        throw new Error(
+          'Settle path requires SDK\'s `executeCustodySettlementBaseChain` ix builder, which is missing or moved. ' +
+          'Run `npm update @flash_trade/magic-trade-client` and retry.',
+        );
+      }
+      const program = (this.sdk as unknown as { program: Parameters<typeof ixModule.executeCustodySettlementBaseChain>[0] }).program;
+      const settleIx = await ixModule.executeCustodySettlementBaseChain(
+        program,
+        this.wallet.publicKey,
+        this.poolConfig.poolId,
+        custody.custodyId,
+        custody.custodyAccount,
+        custody.mintKey,
+        tokenProgramId,
+      );
+      return await this.sendL1Ixs([settleIx], [], `magic.settleExecute.${custodySymbol}`);
     } catch (err) {
       throw new Error(mapSdkError(err, 'settle'));
     }
