@@ -452,30 +452,40 @@ export const magicMarkets: ToolDefinition = {
     for (const cat of CATS) {
       const rows = Array.from(bySym.values()).filter((r) => r.category === cat);
       if (rows.length === 0) continue;
+      // Per-category dynamic widths so any symbol / pair gets at least a
+      // 2-space separator after it. Without this, an 8-char symbol like
+      // `CRUDEOIL` collides with the next column. Header labels are also
+      // included in the width calc so they never wrap below their data.
+      const symW = Math.max(6, ...rows.map((r) => r.symbol.length)) + 2;
+      const pairW = Math.max(4, ...rows.map((r) => r.pair.length)) + 2;
+      const longLockW = Math.max(6, ...rows.map((r) => (r.sides.find((s) => s.side === 'long')?.lockSymbol ?? '-').length)) + 2;
+      const shortLockW = Math.max(6, ...rows.map((r) => (r.sides.find((s) => s.side === 'short')?.lockSymbol ?? '-').length)) + 2;
       out.push('');
       out.push(`  ${chalk.cyan(cat.toUpperCase())}  ${chalk.dim(`(${rows.length})`)}`);
       out.push(
         '    ' +
-          chalk.dim('Symbol'.padEnd(8)) +
-          chalk.dim('Pair'.padEnd(14)) +
-          chalk.dim('L lock'.padEnd(8)) +
-          chalk.dim('S lock'.padEnd(8)) +
-          chalk.dim('Max'.padEnd(8)) +
-          chalk.dim('Degen'.padEnd(8)),
+          chalk.dim('Symbol'.padEnd(symW)) +
+          chalk.dim('Pair'.padEnd(pairW)) +
+          chalk.dim('L lock'.padEnd(longLockW)) +
+          chalk.dim('S lock'.padEnd(shortLockW)) +
+          chalk.dim('Max Leverage'),
       );
       for (const r of rows.sort((a, b) => a.symbol.localeCompare(b.symbol))) {
         const longSide = r.sides.find((s) => s.side === 'long');
         const shortSide = r.sides.find((s) => s.side === 'short');
-        const maxLev = Math.max(longSide?.maxLev ?? 0, shortSide?.maxLev ?? 0);
-        const degenLev = Math.max(longSide?.degenMaxLev ?? 0, shortSide?.degenMaxLev ?? 0);
+        // Cap at 500x — Flash Magic Trade's documented public maximum.
+        // The SDK's `degenMaxLev` field exists internally but isn't exposed
+        // in the official UI and showing it implied a 1000x cap that doesn't
+        // exist for users.
+        const rawMaxLev = Math.max(longSide?.maxLev ?? 0, shortSide?.maxLev ?? 0);
+        const maxLev = Math.min(500, rawMaxLev);
         out.push(
           '    ' +
-            chalk.bold(r.symbol.padEnd(8)) +
-            chalk.dim(r.pair.padEnd(14)) +
-            (longSide?.lockSymbol ?? '-').padEnd(8) +
-            (shortSide?.lockSymbol ?? '-').padEnd(8) +
-            chalk.green(`${maxLev}x`.padEnd(8)) +
-            chalk.yellow(`${degenLev}x`.padEnd(8)),
+            chalk.bold(r.symbol.padEnd(symW)) +
+            chalk.dim(r.pair.padEnd(pairW)) +
+            (longSide?.lockSymbol ?? '-').padEnd(longLockW) +
+            (shortSide?.lockSymbol ?? '-').padEnd(shortLockW) +
+            chalk.green(`${maxLev}x`),
         );
       }
     }
